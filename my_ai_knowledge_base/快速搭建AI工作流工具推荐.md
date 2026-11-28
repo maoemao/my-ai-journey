@@ -1,110 +1,78 @@
-# 快速搭建AI工作流
+# 快速搭建 AI 工作流（Mac 本地零成本实战）
 
-### Apple Silicon Mac AI新手本地运行AI工作流完整教程（2025年11月最新·M芯片最优化版）
+> **一句话大白话**：用 **原生 Ollama（负责跑大模型） + Docker 版 Flowise（负责拖拽画工作流）**，30 分钟就能在你的苹果 M 芯片 Mac 上搭出一套**完全免费、断网也能用**的私人 AI 工作流系统。
 
+---
 
-**原生Ollama（充分利用Metal加速） + Flowise（拖拽工作流）**
+## 一、为什么在 Mac 上推荐这套组合？
 
-整套流程30分钟内搞定，全程免费、完全离线、零云依赖。
+苹果 M 系列芯片（M1/M2/M3/M4）有个天然优势：**统一内存**——你的 32GB/48GB 内存可以直接当显存用，不用像 Windows 那样花几万块买独立显卡。
 
-#### 硬件建议（M芯片实测数据）
-- M1/M2/M3/M4 任意型号都行
-- 内存最低16GB（推荐32GB+，能轻松跑70B）
-- 存储留100GB空闲就够
+* **Ollama 原生装在 Mac 宿主机上**（别放 Docker 里）：才能吃满苹果的 Metal GPU 硬件加速，生成速度快得像开挂。
+* **Flowise 装在 Docker 里**：它只是个轻量级可视化拖拽前端/编排层，用 Docker 一键启停，干净不污染本机环境。
 
-#### 第一步：安装原生Ollama（Mac最优，3分钟，无需Docker，Metal全速）
-
-1. 直接去官网下载Ollama：https://ollama.com/download  
-   点「Download for Mac」，下载完双击安装（苹果芯片版会自动识别）
-
-2. 安装完后，打开终端（Terminal），运行：
-```bash
-ollama serve &   # 后台启动服务（只需一次）
+```text
+浏览器打开 localhost:3000 (Flowise 拖拽工作流)
+        ↓ 通过 host.docker.internal:11434 发请求
+Mac 本机原生 Ollama 服务 (Metal GPU 全速推理)
+        ↓
+本地模型 (如 qwen2.5:14b / 32b)
 ```
 
-3. 下载模型（2025年Mac最强推荐模型，按中文/速度/综合排序）：
+---
 
-```bash
-# 中文最强 + 速度最快（强烈推荐先跑这个）
-ollama run qwen2.5:14b     # 14B参数，M芯片上速度80~110 token/s，中文理解无敌
+## 二、4 步搞定：从零跑通第一个工作流
 
-# 其他Mac神级模型（任选其一）：
-ollama run qwen2.5:32b     # 32B，M4 Pro/Max上120+ token/s，接近GPT-4o水平
-ollama run llama3.1:8b     # 英文最强，综合最均衡
-ollama run llama3.2:11b    # 新款多模态（可看图），超轻快
-ollama run gemma2:27b      # 27B，M芯片最省显存的神器，速度爆表
-ollama run phi4:14b        # 微软新王牌，代码+数学超强
-```
+### 第 1 步：装原生 Ollama 并拉一个中文好用的模型
 
-下载完后直接在终端打字就能聊天，速度快到让你怀疑人生（M4 Max跑qwen2.5:32b能到140+ token/s）。
+1. 去官网 [ollama.com](https://ollama.com/download) 下载 Mac 版，像装普通软件一样拖进应用程序并打开。
+2. 打开终端，下载并试跑一个模型（按你的 Mac 内存选）：
+   * **16GB 内存**：推荐 `ollama run qwen2.5:14b`（中文强、速度快，日常够用）
+   * **32GB / 48GB 内存**：直接上 `ollama run qwen2.5:32b`（理解力和代码能力很强，Mac 上依然非常流畅）
+   * **想看图说话（多模态）**：可以再拉一个 `ollama run llama3.2-vision`
 
-#### 第二步：安装Docker Desktop（只为跑Flowise，2分钟）
+终端里能直接打字聊天，就说明本地模型已经就绪了。
 
-1. 去 https://www.docker.com/products/docker-desktop/ 下载Mac版（Apple Silicon专用）
-2. 双击安装，打开后打开Docker Desktop，让它在后台运行（菜单栏会出现小鲸鱼图标）
+### 第 2 步：装 Docker Desktop
 
-#### 第三步：一键启动Flowise（最简单拖拽工作流平台，2分钟）
+去官网下载 Apple Silicon（M 芯片专用）版本的 Docker Desktop，安装并启动，确保顶部菜单栏出现小鲸鱼图标。
 
-在终端运行这行命令：
+### 第 3 步：一条命令启动 Flowise
+
+在终端运行：
+
 ```bash
 docker run -d --name flowise -p 3000:3000 -v flowise_data:/root/.flowise flowiseai/flowise
 ```
 
-启动成功后，浏览器打开 http://localhost:3000  
-第一次会让你设置账号，随便填一个用户名密码。
+等十几秒，浏览器打开 `http://localhost:3000`，首次进入随便设个本地账号密码就能看到画布了。
 
-#### 第四步：把Ollama连接到Flowise（1分钟）
+### 第 4 步：把 Flowise 连上本机的 Ollama（关键避坑！）
 
-1. 在Flowise点「+ Create New Flow」
-2. 搜索并拖出节点：
-   - Chat Input
-   - ChatOllama  
-   - Chat Output
-3. 双击ChatOllama节点设置：
-   - Base URL：http://host.docker.internal:11434   ← Mac必须这样写！
-   - Model Name：qwen2.5:14b （和你刚才下载的模型名一样）
-   - Temperature：0.7（随意）
-4. 连线：Input → ChatOllama → Output
-5. 点右上角 Save + Start
-6. 右边聊天窗直接打字测试 → 恭喜！你的第一个本地AI工作流跑起来了！
+1. 在 Flowise 里新建一个 Flow，拖出 3 个节点：**Chat Input** → **ChatOllama** → **Chat Output**，依次连线。
+2. 双击 **ChatOllama** 节点配置：
+   * **Base URL**：填 `http://host.docker.internal:11434`
+     > ⚠️ **新手头号大坑**：因为 Flowise 跑在 Docker 容器里，填 `localhost` 指的是容器自己，连不到 Mac 宿主机；必须用 `host.docker.internal` 才能穿透出来找到 Ollama！
+   * **Model Name**：填你刚才下载的模型名（比如 `qwen2.5:14b`）。
+3. 点击保存，在右侧聊天窗直接发一句“你好”，秒回就代表整条链路打通了！
 
-#### 超实用模板（5分钟做出真·好用工具）
+---
 
-Flowise左边有「Templates」市场，直接搜名字一键导入：
+## 三、跑通之后，5 分钟就能直接套用的 4 个实用模板
 
-1. **本地文档问答（最常用）**  
-   搜模板：「Document Q&A with Retrieval」  
-   上传PDF/Word/TXT，直接问文件内容，永不泄密，Mac上秒出答案。
+不用从零画线，直接在 Flowise 左侧 **Templates（模板市场）** 搜名字一键导入，把里面的模型节点换成你的 `ChatOllama` 就能用：
 
-2. **智能个人助理Agent（会用工具）**  
-   搜模板：「ReAct Agent with Tools」或「Autonomous Agent」  
-   能上网搜（加SerpAPI或DuckDuckGo工具）、写文件、计算、看图，全本地跑。
+1. **本地隐私文档问答**（搜 `Document Q&A`）：上传公司合同、PDF 手册，断网也能精准提问，完全不怕数据泄露。
+2. **会查资料的个人助理**（搜 `ReAct Agent`）：给本地模型接上搜索或计算工具，让它自己查完再总结。
+3. **看图说话助手**（搜 `Vision Chat`）：换上视觉模型，拖张报错截图或设计稿进去直接问。
+4. **每日资讯自动汇总**：用定时触发 + RSS 节点抓取文章，让本地模型提炼要点后推送到你的聊天工具或邮箱。
 
-3. **多模态视觉助手（看图说话）**  
-   用 llama3.2:11b 或 llama3.2-vision模型  
-   模板搜「Vision Chat」，拖图片就能问“图里有什么”“帮我P一下”。
+---
 
-4. **每天自动总结新闻/邮件**  
-   加「Scheduler」+「RSS」节点 → Ollama总结 → 发送到企业微信/邮件
+## 四、后续升级路线（玩熟之后）
 
-#### Mac专属加速技巧（让速度再飞20-50%）
+* **想要更漂亮的本地聊天界面 + 图形化下模型**：可以装 **LM Studio**（Mac 原生客户端，体验很丝滑）。
+* **想要更强的单步调试和复杂 Agent 编排**：把 Flowise 换成 **Langflow**。
+* **想把苹果芯片性能压榨到极致**：进阶可以了解苹果官方开源的 **mlx-lm** 推理框架。
 
-- 在Ollama模型设置里加参数（终端运行时）：
-  ```bash
-  ollama run qwen2.5:14b --num-gpu 999   # 强制全Metal GPU，速度拉满
-  ```
-- 内存≥32GB的机器直接上 qwen2.5:32b 或 llama3.1:70b，速度照样80+ token/s
-- 想更极致？后期可以换成 mlx-lm（Apple官方引擎）跑模型，但新手先用Ollama最稳
-
-#### 30天后推荐升级路线（Mac用户终极归宿）
-
-等你玩熟了，直接换：
-- 模型后端 → LM Studio（Mac原生app，最漂亮界面，模型下载最快）
-- 工作流平台 → Langflow（调试最强）或 Jan.ai（最美最简洁，全原生Mac）
-
-我自己M4 Max主力就是：  
-**Ollama原生跑qwen2.5:32b + Flowise做复杂Agent + LM Studio日常聊天**
-
-现在就去试！  
-M芯片跑本地AI是真的爽到飞起，跑完qwen2.5:14b你会直接把ChatGPT卸载。  
-有任何卡住的地方直接截图发我，我手把手帮你调。马上行动，你今天就能用上自己的私人GPT-4o了！
+> **一句话速记**：Mac 跑本地 AI 最省心的起步配方 = **宿主机原生 Ollama + Docker 跑 Flowise**，记住容器连宿主机一定要用 `host.docker.internal:11434`。

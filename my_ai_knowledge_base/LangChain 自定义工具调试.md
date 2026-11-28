@@ -1,243 +1,55 @@
-# LangChain 自定义工具调试
+# LangChain 自定义工具与调试排错
 
-> **TL;DR**
-> 这篇笔记教你给 LangChain Agent 装上"手"——自定义 Tool，让大模型能真正执行查天气、调 API 这类操作。同时带你掌握三种调试姿势：控制台打印、自定义回调、LangSmith 可视化平台，彻底搞清楚模型到底调没调你的工具、传了什么参数。
-
-好问题，这个是你在用 LangChain 开发智能 Agent 时必定会碰到的实际环节。
-
-主题是：
-
-> **LangChain 自定义工具（Custom Tools）调试与可视化链路追踪**
+> **一句话大白话**：大模型本来只是个“只动嘴不动手”的军师，**Tool（工具）就是给它装上的手脚**（查数据库、调公司接口、算账）。而开发 Tool 时最头疼的不是写函数本身，而是**搞清楚：模型到底调没调它？传进去的参数对不对？**
 
 ---
 
-## **🧩 一、工具（Tool）的本质**
+## 一、Tool 的本质：大模型是怎么“学会”调你的函数的？
 
-在 LangChain 的设计中：
+很多新手误以为要把 Python 代码喂给大模型。其实根本不是！大模型**完全看不到你的函数实现代码**，它看到的只有一份**“接口说明书”**：
 
-> **Tool = 一个 LLM 可以调用的可执行函数（Function）**
->
-> 🔧 类比：Tool 就像你给一个聪明的助理配备了一套"工具箱"，助理会根据任务需要自己伸手拿合适的工具用。
+* **工具名称（name）**：比如 `query_order_status`
+* **用途描述（description）**：比如“当用户询问订单物流进度、是否发货时调用，需要传入订单号”
+* **入参规范（args_schema）**：每个参数叫什么、什么类型、举个例子（前端同学可以把它直接理解为 **OpenAPI / Swagger 文档**）
 
-它允许大模型具备**执行能力**，比如：
-
-- 访问数据库
-- 查询天气
-- 调用外部 API
-- 执行 Python 计算
-
-**每个 Tool 都有输入、输出、描述文档**，LLM（大语言模型）会根据描述决定何时调用它。
-
----
-
-## **⚙️ 二、创建一个自定义 Tool**
-
-LangChain 提供了两种主流方式：
-
-### **✅ 1️⃣ 使用 `@tool` 装饰器（推荐）**
-
-> 装饰器（Decorator）：Python 里一种在函数定义上方加 `@xxx` 的语法糖，能在不改函数本体的情况下"附加"额外能力，这里就是把普通函数升级成 LangChain 能识别的 Tool。
-
-这段代码做什么：定义一个汇率查询工具，LLM 看到它的描述后就知道"哦，问汇率就调这个"。
-
-```python
-from langchain.tools import tool
-
-@tool("get_exchange_rate", return_direct=False)
-def get_exchange_rate(currency: str) -> str:
-    """
-    获取美元兑指定货币的汇率。
-    参数:
-        currency: 货币代码，如 CNY, EUR, JPY。
-    """
-    rates = {"CNY": 7.1, "EUR": 0.9, "JPY": 151.3}
-    return f"1 USD = {rates.get(currency.upper(), '未知')} {currency}"
-```
-
-> LLM 在看到这个函数的描述后，会自动学会如何调用它。
-
----
-
-### **✅ 2️⃣ 手动继承 `BaseTool`（高级控制）**
-
-> BaseTool：LangChain 提供的"Tool 模板基类"，继承它就像填一张规范表格，能精确控制输入格式验证、同步/异步执行等细节。
-
-这段代码做什么：用更完整的面向对象方式定义一个天气查询工具，同时用 Pydantic Schema 约束输入参数格式，防止模型传错参数。
-
-```python
-from langchain.tools import BaseTool
-from typing import Type
-from pydantic import BaseModel, Field
-
-class WeatherInput(BaseModel):
-    city: str = Field(..., description="城市名称")
-
-class WeatherTool(BaseTool):
-    name = "get_weather"
-    description = "获取城市天气信息"
-    args_schema: Type[BaseModel] = WeatherInput
-
-    def _run(self, city: str):
-        return f"{city} 今天晴，25°C"
-
-    async def _arun(self, city: str):
-        return self._run(city)
-```
-
-**关键点解释：**
-- `args_schema`：告诉 LangChain 这个工具期望接收什么格式的参数，模型传参前会先做校验
-- `_run`：同步调用入口；`_arun`：异步调用入口，两个都要实现，以防 Agent 用不同方式调用
-
----
-
-## **🧠 三、将 Tool 注入到 Agent 中**
-
-这段代码做什么：把上面两个工具"装"进一个 Agent，让它能根据用户问题自动选择调用哪个工具。
-
-```python
-from langchain.agents import initialize_agent, AgentType
-from langchain.chat_models import ChatOpenAI
-
-llm = ChatOpenAI(model="gpt-4o-mini")
-tools = [get_exchange_rate, WeatherTool()]
-
-agent = initialize_agent(
-    tools,
-    llm,
-    agent_type=AgentType.ZERO_SHOT_REACT_DESCRIPTION,
-    verbose=True
-)
-```
-
-> `ZERO_SHOT_REACT_DESCRIPTION`：Agent 的推理策略之一，意思是"不需要示例，直接靠工具描述来决定怎么用"，就像一个新员工没受过专项培训，但只要给他岗位说明书就能上手。
-
-现在 Agent 已经可以自动决定调用哪个工具，例如：
-
-```python
-agent.invoke("告诉我上海的天气，并换算成美元价格下的旅游预算。")
+运行时的真实流程是这样的：
+```text
+用户问：“帮我查下订单 20261128001 到哪了”
+   ↓ 大模型翻看“工具说明书”，发现 query_order_status 最匹配
+   ↓ 大模型输出一个结构化指令：{ tool: "query_order_status", args: { order_id: "20261128001" } }
+   ↓ LangChain 拦截到这个指令，真正去执行你的后端函数并拿到结果
+   ↓ 把结果塞回给大模型 → 大模型用人话回复用户
 ```
 
 ---
 
-## **🧩 四、调试工具调用过程**
+## 二、定义自定义工具的 2 种姿势
 
-### **✅ 1️⃣ `verbose=True` 模式（最简单）**
-
-执行时会在控制台打印：
-
-- 模型思考过程（Thought）
-- 工具调用名称与参数
-- 工具返回值
-- 最终回答
-
-够用，适合快速验证工具有没有被调用到。
+1. **轻量快捷版（`@tool` 装饰器）**：给普通函数戴顶帽子，写清楚注释（Docstring）就行，适合 80% 的简单查询接口。
+2. **严谨可控版（继承 `BaseTool` + Pydantic Schema）**：给每个入参做强类型校验和详细字段说明，同时支持同步/异步调用，适合参数复杂、容错要求高的生产接口（比如创建工单、申请退款）。
 
 ---
 
-### **✅ 2️⃣ 使用 `CallbackHandler` 自定义日志调试**
+## 三、工具调不通怎么查？3 招从简到全的调试法
 
-LangChain 的回调系统（Callback System）允许你在工具调用前后插入钩子（Hook）——可以把它想成"埋点"，工具每次启动或结束时都会触发你写的代码。
+做 Agent 开发最常遇到“我明明给了工具，它死活不调”或“传了一堆乱七八糟的参数”。按排查深度用下面 3 招：
 
-这段代码做什么：自定义一个调试回调，在工具开始调用和返回结果时分别打印日志，方便精确定位问题。
-
-```python
-from langchain.callbacks.base import BaseCallbackHandler
-
-class MyDebugHandler(BaseCallbackHandler):
-    def on_tool_start(self, serialized, input_str, **kwargs):
-        print(f"🧰 [Tool Start]: {serialized['name']}({input_str})")
-
-    def on_tool_end(self, output, **kwargs):
-        print(f"✅ [Tool Result]: {output}")
-
-agent = initialize_agent(
-    tools,
-    llm,
-    agent_type=AgentType.ZERO_SHOT_REACT_DESCRIPTION,
-    callbacks=[MyDebugHandler()],
-)
-```
-
-**关键点解释：**
-- `on_tool_start`：工具刚被调用时触发，`serialized['name']` 是工具名，`input_str` 是传入参数
-- `on_tool_end`：工具执行完毕时触发，`output` 是返回值
-
-这能帮你准确定位工具调用输入输出。
+| 调试方式 | 大白话怎么用 | 前端类比 | 适用阶段 |
+| --- | --- | --- | --- |
+| **控制台打印（`verbose=True`）** | 运行时把“模型想了啥 → 调了哪个工具 → 传了啥参 → 返回了啥”全打在终端 | `console.log` | 本地写 Demo 快速看一眼 |
+| **自定义回调（CallbackHandler）** | 在 `on_tool_start` / `on_tool_end` 钩子里写自己的日志逻辑 | Axios 请求/响应拦截器 | 精准打日志、统计单个工具耗时 |
+| **LangSmith 可视化追踪** | 配好环境变量，所有执行轨迹自动上传到网页端看树状时间轴 | Chrome DevTools Network + Sentry | **团队协作、排查复杂多步 Agent 的终极神器** |
 
 ---
 
-### **✅ 3️⃣ 使用 LangSmith 可视化调试（推荐）**
+## 四、踩坑排雷速查表（90% 的 Bug 都在这 5 条里）
 
-LangSmith 是 LangChain 官方推出的链路监控平台（可以理解为 Agent 版的"行车记录仪"，把每次调用的完整过程都录下来，在网页上回放）。
+| 遇到的坑 | 真实原因（大白话） | 怎么修 |
+| --- | --- | --- |
+| **工具根本没被调用** | 你的 `description` 写得太敷衍（比如只写了“查数据”），模型不知道啥时候该用它 | 把描述写得像给实习生的操作指南，明确写清**触发条件和边界** |
+| **模型传错参数格式** | 没写参数类型和格式示例，模型自己猜（比如你想要 `2026-11-28`，它传了“今天”） | 用 `args_schema` 严格声明字段类型，并在描述里写明格式示例 |
+| **工具报错导致整个对话崩溃** | 接口抛异常没捕获，直接把堆栈甩出来了 | 工具内部做好 `try/except`，把错误转成**模型能听懂的提示语**（如“未找到该订单号，请向用户核实”） |
+| **Agent 陷入死循环反复调同一个工具** | 工具返回内容含糊（比如只返回空字符串 `""`），模型以为没调成功就一直重试 | 明确返回业务语义（如“查询成功，但无记录”），并给 Agent 设最大迭代次数上限 |
+| **返回结果太大撑爆上下文** | 工具直接把接口返回的 500 行原始 JSON 全塞给了模型 | 在工具函数里先做字段裁剪，只返回回答问题必需的 3～5 个核心字段 |
 
-这段代码做什么：安装 LangSmith 并配置环境变量，之后所有 Agent 调用会自动上传到平台。
-
-```bash
-pip install langsmith
-export LANGCHAIN_TRACING_V2="true"
-export LANGCHAIN_API_KEY="你的LangSmith密钥"
-```
-
-执行任意 agent 调用时，会自动上传到 LangSmith 平台，你可以在 Web 界面看到：
-
-- 每个工具调用的参数
-- LLM 生成的思考链
-- 输入输出延迟
-- Token（模型计费单位，大约 4 个英文字母 = 1 token）消耗情况
-
-这在团队协作开发 Agent 时非常有用，不用每个人都在本地加调试代码，直接共享链路记录就行。
-
----
-
-## **🧠 五、调试要点与常见问题**
-
-| **问题**                      | **可能原因**                  | **解决建议**                                |
-| ----------------------------- | ----------------------------- | ------------------------------------------- |
-| 工具从未被调用                | 描述不够清晰，LLM 不理解何时用 | 修改 `description`，用自然语言清楚说明用途   |
-| 工具被调用但参数错误          | 模型未正确解析输入格式        | 定义 `args_schema` 并描述字段含义           |
-| 工具输出乱码或报错            | 返回类型不标准                | 确保 `_run()` 返回 `str`                    |
-| Agent 死循环调用同一个 Tool   | 工具描述或输出误导模型        | 限制 Tool 使用次数或手动终止                |
-| 想在外部可视化调试            | 需要链路监控                  | 开启 LangSmith tracing 上传调用链路         |
-
----
-
-## **🔧 六、进阶技巧**
-
-1. **组合 Tool（复合功能）**
-
-   - 让一个 Tool 内部再调用多个 API；
-   - 或者让 LLM 自行选择使用多个 Tool 的顺序。
-
-2. **使用动态 Tool**
-
-   这段代码做什么：在运行时动态创建一个工具，而不是提前用装饰器定义好，适合工具逻辑需要根据配置灵活变化的场景。
-
-   ```python
-   from langchain.tools import Tool
-   
-   Tool.from_function(
-       func=my_function,
-       name="dynamic_tool",
-       description="动态生成的工具"
-   )
-   ```
-
-3. **多模态 Tool**
-
-   工具可以返回图片/音频链接，配合 ChatOpenAI 支持多模态输出（如 DALL·E 文生图、Whisper 语音识别）。
-
-4. **链式调试**
-
-   可把 Tool 嵌入 Chain（链，即多步骤流程的组合）中，通过 SequentialChain（顺序链，按固定顺序执行多个步骤）管理逻辑顺序。
-
----
-
-## **📊 七、总结**
-
-| **目标**                  | **工具/机制**               | **调试方式**           |
-| ------------------------- | --------------------------- | ---------------------- |
-| 快速定义函数型工具        | `@tool` 装饰器              | `verbose=True`         |
-| 精确控制输入输出          | 继承 `BaseTool`             | 自定义 `CallbackHandler` |
-| 可视化链路调试            | LangSmith                   | Web 界面查看链路       |
-| 实时日志追踪              | `BaseCallbackHandler`       | 控制台输出             |
-| 集成多模态 / 复合调用     | `Tool.from_function` + Agent | LangSmith 监控         |
+> **一句话速记**：**Tool 的灵魂不是代码，而是写给大模型看的“说明书（description + 参数 schema）”**；排错时别猜，先用 `verbose` 或 **LangSmith** 看清模型到底传了什么参。

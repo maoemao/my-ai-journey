@@ -1,208 +1,56 @@
-# LangGraph多代理协作
+# LangGraph 多代理协作（Multi-Agent）
 
-下面我给你一份 **工程级、可直接落地的《LangGraph 多代理（Multi-Agent）协作指南》**，重点讲 **如何在 LangGraph 中实现多智能体协作、任务拆解、ReAct + RAG + 工具链整合**，并保证可控、可恢复、可审计。
+> **一句话大白话**：一个提示词写 2000 字、塞 20 个工具给**单个 Agent**，它就像一个被逼着同时干产品、开发、测试、运营的“全能打工人”——**干啥都容易乱套**。**多代理协作**就是把大活拆成小岗位，让几个各司其职的专职 AI 组成一个小团队，在 LangGraph 这张流程图里按规矩接力干活。
 
-------
+---
 
-# 🚀 一、LangGraph 多代理协作本质
+## 一、什么时候需要上“多代理”？（别为了炫技而拆）
 
-LangGraph 的多代理协作，核心思想是：
+* **单 Agent 够用的情况**：只有 3～5 个工具、逻辑简单（比如普通问答 + 查订单）。
+* **该拆成多 Agent 的信号**：
+  1. 工具超过 10 个，单个模型经常选错工具；
+  2. 提示词越写越长，不同任务的要求互相打架（既要严谨查数，又要活泼写文案）；
+  3. 需要“**自己做完让另一个角色挑刺审核**”（比如写完代码/报告后，专门让审稿员打回修改）。
 
-> **每个代理（Agent）作为独立节点或子图（SubGraph）存在，共享 State 与 checkpoint，通过 Router/Coordinator 控制任务流和协作顺序。**
+---
 
-典型场景：
+## 二、最经典的多代理团队分工（3 人组实战例子）
 
-- Planner Agent：拆解任务 → 生成子任务列表
-- Executor Agent：执行每个子任务（可调用工具、检索、SQL）
-- Critic Agent：评估结果 → 提出优化建议
-- Human Agent：在必要节点插入 HITL（中断 + send）
+假设老板要求：**“帮我整理一份 2024 年销售分析报告。”**
+在 LangGraph 里，我们可以搭一个 **“规划师 + 执行员 + 审稿人”** 的铁三角，共用同一个全局状态（State 进度板）：
 
-优势：
-
-- 可控性高
-- 可观察每个代理的动作
-- 可恢复、可回放
-- 支持复杂任务和长链路
-
-------
-
-# 🧱 二、核心组件关系
-
-```
-Planner Agent → Executor Agent → Critic Agent
-        ↓                 ↑
-       Router / Coordinator
-        ↓
-      State / Checkpoint（共享）
+```text
+[START] 收到需求：“整理 2024 销售分析报告”
+   ↓
+[1. Planner 规划师]：把大目标拆成 3 个具体子任务写入 state.tasks
+   (① 查全年 SQL 销售数据；② 搜行业公开报告；③ 汇总成文档)
+   ↓
+[2. Executor 执行员] ←──────┐ (循环：只要 tasks 里还有待办，就逐个领任务去调工具干活)
+   把每个子任务的结果写入 state.observations
+   ↓ (所有子任务全部干完)
+[3. Critic 审稿员]：通读所有结果，检查数据有没有矛盾、逻辑全不全
+   ├── 不合格 → 给出修改意见，打回给 Executor 补查/重写！
+   └── 合格   → 输出最终精美报告 → [END]
 ```
 
-- **State**：多代理共享状态
-- **Checkpointer**：每个代理状态快照
-- **Router / Coordinator**：控制代理执行顺序
-- **Node / SubGraph**：每个代理的执行逻辑
-- **Interrupt + Send**：支持 HITL 或用户干预
+前端同学可以把这种结构类比成**微前端或专业化组件拆分**：每个 Agent 只盯着自己那一小块职责和专属工具，提示词短小精悍，出错率直线下降。
 
-------
+---
 
-# 🧠 三、定义共享 State（Multi-Agent 必备）
+## 三、多代理常见的 3 种协作阵型
 
-```python
-from typing import TypedDict, List
-from langchain_core.messages import BaseMessage
+| 阵型 | 大白话比喻 | 适用场景 |
+| --- | --- | --- |
+| **流水线接力型** | 工厂装配线：A 干完交 B，B 干完交 C | 内容生产（调研 → 写稿 → 排版）、客服分流 |
+| **主管分发路由型（Supervisor）** | 一个“项目经理 Agent”看一眼需求，派给对应的专家（SQL 专家 / 文档专家 / 售后专家），干完再汇报给经理汇总 | **企业综合智能助手（最常用）** |
+| **反思打回型（Executor + Critic）** | 开发者写完提 PR，Code Review 没过打回重写，直到通过 | 写代码、写严谨报告、生成复杂 SQL |
 
-class MultiAgentState(TypedDict):
-    messages: List[BaseMessage]          # 历史消息
-    tasks: List[str]                      # 待办子任务列表
-    current_task: str                     # 当前执行任务
-    observations: dict                    # 各代理执行结果
-    agent_logs: dict                      # 每个代理执行记录
-```
+---
 
-每个代理读取、更新共享 State。
+## 四、落地多代理最容易踩的 3 个坑
 
-------
+1. **别让“打回重写”变成无限死循环**：Critic 挑刺太严，可能会和 Executor 互相扯皮 20 轮烧光 Token——**一定要在 State 里记一个重试计数器**（比如最多打回 2 次，超过直接输出当前最佳版本或转人工）。
+2. **信息传递别全量乱塞**：如果每个 Agent 都把自己的全部思考废话塞进共享 `messages`，上下文很快就会爆炸。用结构化字段（如 `tasks`、`observations`、`agent_logs`）按需交接，更干净省钱。
+3. **每个专家 Agent 可以封装成独立子图（SubGraph）**：方便单独测试、单独调试，出问题一眼定位是哪个“员工”掉了链子。
 
-# 🧩 四、构建多代理节点（最小示例）
-
-### 1）Planner Agent
-
-负责拆解任务：
-
-```python
-def planner_node(state: MultiAgentState):
-    task_desc = state["messages"][-1].content
-    subtasks = llm.invoke([HumanMessage(f"拆解任务: {task_desc}")])
-    state["tasks"] = subtasks.split("\n")
-    state["agent_logs"]["planner"] = subtasks
-    return state
-```
-
-------
-
-### 2）Executor Agent
-
-逐个执行子任务：
-
-```python
-def executor_node(state: MultiAgentState):
-    current = state["tasks"].pop(0)
-    obs = tool_or_llm_execute(current)
-    state["current_task"] = current
-    state["observations"][current] = obs
-    state["agent_logs"].setdefault("executor", []).append((current, obs))
-    return state
-```
-
-------
-
-### 3）Critic Agent
-
-评估所有执行结果：
-
-```python
-def critic_node(state: MultiAgentState):
-    obs_summary = "\n".join([f"{k}: {v}" for k, v in state["observations"].items()])
-    critique = llm.invoke([HumanMessage(f"评估结果:\n{obs_summary}")])
-    state["agent_logs"]["critic"] = critique
-    return state
-```
-
-------
-
-# 🔀 五、构建多代理工作流 Graph
-
-```python
-from langgraph.graph import StateGraph, END
-
-graph = StateGraph(MultiAgentState)
-
-graph.add_node("planner", planner_node)
-graph.add_node("executor", executor_node)
-graph.add_node("critic", critic_node)
-
-graph.set_entry_point("planner")
-
-# 条件流：Planner → Executor → Critic → END
-graph.add_edge("planner", "executor")
-graph.add_edge("executor", "executor", condition=lambda s: len(s["tasks"])>0)
-graph.add_edge("executor", "critic", condition=lambda s: len(s["tasks"])==0)
-graph.add_edge("critic", END)
-
-app = graph.compile()
-```
-
-说明：
-
-- Executor 节点支持循环 → 处理所有子任务
-- Critic 节点在任务完成后执行
-- Planner 只执行一次，拆解任务
-
-------
-
-# 🧪 六、运行示例（多代理协作）
-
-```python
-events = app.stream(
-    {"messages": [HumanMessage("整理2024销售分析报告")]},
-    config={"thread_id": "u01"}
-)
-
-for e in events:
-    print(e)
-```
-
-- 每个事件可观察：Planner 生成的任务、Executor 执行结果、Critic 评估
-- 可结合 Checkpointer 保存状态，支持中断恢复
-- 可结合 HITL 让用户对某些子任务确认或修改
-
-------
-
-# 🔥 七、工程级优化建议
-
-1. **多代理子图拆分**
-   - 每个代理可以是独立 SubGraph，便于调试和复用
-2. **共享 State + agent_logs**
-   - 记录每个代理的历史，方便审计、回放和异常追踪
-3. **Checkpoint + Streaming**
-   - 每个节点执行都可 checkpoint
-   - 流式输出 Executor 的中间结果
-   - Critic 可在流式过程中持续评估
-4. **Router / Coordinator**
-   - 可动态调整代理顺序
-   - 支持分支策略，例如不同任务由不同 Executor 处理
-5. **HITL / Send**
-   - 让用户在 Planner 拆解任务或 Executor 执行前中断确认
-   - 支持安全审查、敏感操作确认
-
-------
-
-# 🧩 八、多代理 ReAct + RAG 扩展（生产最常用）
-
-1. Planner Agent → 拆任务
-2. Executor Agent → 对每个子任务使用 RAG 检索 + LLM 生成
-3. Critic Agent → 评估执行结果是否完整或合理
-4. Router Agent → 根据 Critic 输出调整下一步任务
-5. Human Agent → HITL 处理异常或敏感操作
-
-整个流程可持续、可恢复、可审计。
-
-------
-
-# 🎯 九、总结
-
-**LangGraph 多代理协作 = SubGraph + 多节点 + Router + State + Checkpoint + HITL + Streaming**
-
-特点：
-
-- 可控多任务、多代理协作
-- 中断恢复 + 人机交互
-- 可追溯执行轨迹
-- 可扩展为 RAG + ReAct + 工具链 Agent
-- 企业级复杂 workflow 理想实现
-
-一句话：
-
-> **LangChain 是工具调用框架，LangGraph 是企业级多代理协作引擎。**
-
-------
-
+> **一句话速记**：多代理协作不是让 AI 瞎开群聊，而是**把复杂任务拆成专职岗位，用 LangGraph 的共享 State 和路由规则管好它们的交接、打回和重试上限**。

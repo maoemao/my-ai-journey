@@ -1,260 +1,48 @@
-# LangChain整合维基百科实现网页问答
+# LangChain 整合维基百科实现网页问答
 
-下面给你一套 **LangChain 整合维基百科（Wikipedia）实现网页问答的完整方案**，从依赖、检索器、RAG 流水线、到增强检索、最终问答接口，全流程都讲清楚，让你直接能在项目里用。
+> **一句话大白话**：不用自己写爬虫去抠网页 HTML，LangChain 内置了 `WikipediaLoader`，能**直接按关键词把维基百科词条正文抓下来，切块存进临时向量库，再让大模型照着百科原文精准回答**——特别适合拿来做“通用背景知识外挂”。
 
-内容是实打实的工程级实现，而不是一堆概念。
+---
 
-------
+## 一、这套方案怎么跑通的？（完整流水线）
 
-# 🚀 一、整体能力：你能实现什么？
+假设用户问了一个冷门专业问题：**“什么是室温超导体？2023 年那个 LK-99 事件最后怎么收场的？”**
 
-**LangChain + Wikipedia 数据源 + LLM = 任意维基页面问答系统**
+如果只靠大模型自己的记忆，容易记混细节；整合维基百科后的流程是这样的：
 
-包括：
-
-- 指定条目问答
-- 自动搜索维基词条
-- 多轮对话
-- RAG 检索增强
-- 网页问答（提取正文）
-- 自定义分片、rerank、上下文压缩
-
-------
-
-# 🧱 二、安装依赖
-
-```bash
-pip install langchain wikipedia
-pip install langchain-openai   # 如果你用 DeepSeek / OpenAI
+```text
+用户提问：“什么是室温超导体？”
+   ↓ ① 自动检索抓词条（WikipediaLoader，设置 lang="zh"，抓取最相关的 2～3 个词条）
+   ↓ ② 切分长正文（维基词条动辄上万字，按 500 字一块切分，重叠 50 字）
+   ↓ ③ 建索引检索（存入轻量向量库 Chroma，捞出和问题最相关的 3～5 段）
+   ↓ ④ 精排压缩（可选：用 Reranker 踢掉无关背景，只留核心段落）
+   ↓ ⑤ 大模型照着原文总结回答 + 附上维基词条链接作为出处
 ```
 
-------
+---
 
-# 🧲 三、维基百科加载器（最基础）
+## 二、为什么不能直接把整篇维基百科塞给模型？
 
-LangChain 已内置 WikipediaLoader。
+一篇稍微热门的维基词条（比如“人工智能”或“JavaScript”）动辄几万字：
+* **全塞进去**：又慢又烧 Token，且中间夹杂大量历史年表和参考列表，模型注意力容易分散；
+* **先切块 + 精排压缩再喂**：只把真正回答用户问题的那 3 段提炼出来，准确率高、速度快、成本低。
 
-```python
-from langchain.document_loaders import WikipediaLoader
+---
 
-docs = WikipediaLoader(query="大语言模型", load_max_docs=3).load()
-for d in docs:
-    print(d.metadata)
-```
+## 三、两种实用玩法对比
 
-你会得到：
+| 玩法 | 大白话怎么做 | 适合场景 |
+| --- | --- | --- |
+| **离线预建专题百科库** | 提前把某领域（如前端框架、医疗常识）的 50 个词条抓下来，持久化存进向量库 | 垂直领域问答助手（响应极快，不用每次现抓） |
+| **实时自动搜索问答** | 用户一提问，先让大模型提炼关键词 → 实时调维基 API 抓词条 → 现场检索回答 | 开放域百科问答、或者作为 Agent 的一个外部查询工具 |
 
-```json
-{
-  "title": "大语言模型",
-  "source": "wikipedia",
-  "url": "https://zh.wikipedia.org/wiki/..."
-}
-```
+---
 
-并且 `page_content` 已自动提取好了正文。
+## 四、实战落地时的 4 个避坑经验
 
-------
+1. **别拿用户整句口语直接搜维基**：用户问“那个会发光的深海鱼叫啥来着”，直接扔给维基搜索大概率搜不到；先让大模型把问题提炼成 1～2 个标准关键词再调 `WikipediaLoader`。
+2. **记得显式指定语言（`lang="zh"`）**：默认可能拉英文词条，中文问答记得设成中文（或者中英双语互补）。
+3. **长词条一定要加精排或压缩**：维基正文非常长，加上 `MultiQuery` 或 `BGE-Reranker` 后，回答精准度提升最明显。
+4. **注意网络与缓存**：国内环境访问维基需要网络代理，且热门词条建议缓存到本地，别每次都重复发外部请求。
 
-# ✂️ 四、分片（RAG 的关键步骤）
-
-维基百科页都很长，必须切片。
-
-```python
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=500,
-    chunk_overlap=50
-)
-chunks = splitter.split_documents(docs)
-```
-
-------
-
-# 🔮 五、构建向量库（Chroma 最适合开发）
-
-```python
-from langchain.vectorstores import Chroma
-from langchain.embeddings import OpenAIEmbeddings
-
-embed = OpenAIEmbeddings(model="text-embedding-3-large")
-vectorstore = Chroma.from_documents(
-    chunks, embed, persist_directory="./wiki_db"
-)
-```
-
-> 若用 DeepSeek Embedding，只要换模型名即可。
-
-------
-
-# 🔍 六、构建 Retriever（网页问答核心）
-
-```python
-retriever = vectorstore.as_retriever(
-    search_kwargs={"k": 5}
-)
-```
-
-这是最基础版本。
-
-------
-
-# 🤖 七、构建 LLM（DeepSeek / OpenAI）
-
-（DeepSeek 示例）
-
-```python
-from langchain_openai import ChatOpenAI
-
-llm = ChatOpenAI(
-    model="deepseek-chat",
-    api_key="你的key",
-    temperature=0.2
-)
-```
-
-------
-
-# 🔗 八、构建 RAG（主链路）
-
-```python
-from langchain.chains import RetrievalQA
-
-qa = RetrievalQA.from_chain_type(
-    llm=llm,
-    retriever=retriever,
-    chain_type="stuff"
-)
-```
-
-使用：
-
-```python
-result = qa("介绍一下大语言模型的主要特点")
-print(result)
-```
-
-------
-
-# 🚀 九、高阶：自动搜索维基百科（搜索 + 加载 + RAG 全自动）
-
-如果用户不知道具体词条，你可以用维基查询 API 自动搜索。
-
-```python
-def wiki_query(question):
-    from langchain.document_loaders import WikipediaLoader
-
-    # 自动搜索
-    docs = WikipediaLoader(
-        query=question, 
-        load_max_docs=3, 
-        lang="zh"
-    ).load()
-
-    chunks = splitter.split_documents(docs)
-
-    # 构建临时向量库
-    vectorstore = Chroma.from_documents(chunks, embed)
-
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-
-    qa = RetrievalQA.from_chain_type(
-        llm=llm,
-        retriever=retriever,
-        chain_type="stuff"
-    )
-    return qa(question)
-```
-
-调用：
-
-```python
-print(wiki_query("什么是超导体？"))
-```
-
-你已经拥有一个**全自动维基百科问答系统**。
-
-------
-
-# 🧠 十、再升级（强烈推荐）：知识增强检索器
-
-### 1）MultiQueryRetriever（多查询增强）
-
-```python
-from langchain.retrievers.multi_query import MultiQueryRetriever
-
-retriever = MultiQueryRetriever.from_llm(
-    retriever=retriever, llm=llm
-)
-```
-
-适用于精度不足时。
-
-------
-
-### 2）Reranker 精排（BGE-Reranker）
-
-```python
-from langchain.retrievers.context_compressor import ContextualCompressionRetriever
-from langchain_community.document_transformers import BGERerank
-
-reranker = BGERerank(top_n=3)
-compression = ContextualCompressionRetriever(
-    base_compressor=reranker,
-    base_retriever=retriever
-)
-```
-
-LLM 看到的 context 更精准、短、质量高。
-
-------
-
-### 3）LLM-based 压缩（深度摘要）
-
-```python
-from langchain.retrievers.document_compressors import LLMChainExtractor
-
-compressor = LLMChainExtractor.from_llm(llm)
-compression = ContextualCompressionRetriever(
-    base_retriever=retriever,
-    base_compressor=compressor
-)
-```
-
-超长文档问答特别有效。
-
-------
-
-# 🏷️ 十一、构建完整 Web 服务（FastAPI 示例）
-
-```python
-from fastapi import FastAPI
-app = FastAPI()
-
-@app.post("/ask")
-def ask(question: str):
-    return {"answer": wiki_query(question)}
-```
-
-直接可部署成网页问答 API。
-
-------
-
-# 🔥 十二、实战建议（关键）
-
-1. **维基百科内容非常长** → 必须切片 + 压缩
-2. **自动搜索很重要** → 用户提问通常不是词条名
-3. **Hybrid 检索胜率更高** → BM25 + 向量
-4. **Rerank 提升最明显**
-5. **上下文压缩能显著降低 token 用量**
-
-------
-
-# 📌 总结（给你一句最实用的）
-
-> **整合维基百科 = WikipediaLoader + 分片 + 向量库 + RAG。
->  真正效果取决于：多查询检索 + rerank + 压缩 + prompt 设计。**
-
-------
-
+> **一句话速记**：整合维基百科 = **先提炼关键词抓正文 → 切块精排 → 喂给模型作答**，是给 AI 补齐公开百科知识最省事的现成管道。

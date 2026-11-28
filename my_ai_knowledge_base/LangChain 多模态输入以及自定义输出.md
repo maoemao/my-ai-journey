@@ -1,324 +1,73 @@
-# LangChain 多模态输入以及自定义输出
+# LangChain 多模态输入与自定义结构化输出
 
-> **TL;DR**
-> LangChain 现在不只能处理文字——图片、音频、文件都能塞进去一起问模型。问完之后，你还能让模型按你想要的格式（JSON、Python 对象）输出，而不是一堆没法用的散文。这篇笔记带你把这两件事串起来，配合 LCEL 管道，搭出可用于生产的工作流。
+> **一句话大白话**：以前调大模型只能“发一段字 → 收一段散文”；现在 LangChain 帮你搞定两件工程刚需：**① 进门啥都能收**（文字+图片+语音一起喂给模型）；**② 出门格式锁死**（让模型乖乖吐出标准 JSON/对象，直接给前端渲染或存数据库，不用写一堆正则去抠字符串）。
 
-------
+---
 
-## **🧩 一、LangChain 多模态输入（Multi-modal Input）**
+## 一、多模态输入：像发微信一样同时发文字、图片和语音
 
-### **1️⃣ 背景**
+过去做图片理解，你得先接 OCR 识别文字、再把文字喂给大模型；现在 GPT-4o、Claude、Gemini、Qwen-VL 这类多模态模型本身就能“看图/听音”。
 
-LangChain 以前（v0.x）主要面向文本输入。
+在 LangChain 里，多模态输入的核心思路特别简单：**把一条消息的 `content` 从纯字符串，变成一个“内容块数组”**（前端同学可以把它类比成富文本编辑器的 Block 列表）：
 
-在 2024–2025 年的版本中（尤其配合 **LCEL**（LangChain Expression Language，一种像搭积木一样把提示词、模型、解析器串联起来的链式写法）+ **ChatOpenAI**），已经可以无缝支持：
-
-- 图像（image）
-- 音频（audio）
-- 文本（text）
-- 文件（pdf、excel、json 等结构化输入）
-
-多模态就像是你跟朋友发微信——以前只能发文字，现在可以同时发文字、图片、语音，朋友（模型）能同时看完再回复你。
-
-------
-
-### **2️⃣ 图像输入示例（OpenAI GPT-4o / Claude 3 / Gemini 等）**
-
-> 这段代码做什么：把一张图片的 URL 和一段提问文字打包成一条消息，发给支持视觉的模型，让它描述图片内容。
-
-```python
-from langchain.chat_models import ChatOpenAI
-from langchain.schema import HumanMessage
-from langchain.schema.messages import HumanMessage
-
-llm = ChatOpenAI(model="gpt-4o")  # 支持多模态
-
-msg = HumanMessage(
-    content=[
-        {"type": "text", "text": "描述这张图片的内容"},
-        {"type": "image_url", "image_url": "https://example.com/dog.jpg"},
-    ]
-)
-
-response = llm.invoke([msg])
-print(response.content)
-```
-
-**关键点解释：**
-- `content` 是一个列表，每个元素是一种"通道"，文字是 `"type": "text"`，图片是 `"type": "image_url"`
-- 只需要换 `model` 名称就能切换到 Claude 3 或 Gemini，消息结构不变
-
-> ✅ GPT-4o、Claude 3、Gemini Pro Vision 都可以直接用这种消息结构。
-
-------
-
-### **3️⃣ 音频输入示例（语音识别 + 文本理解）**
-
-> 这段代码做什么：把本地音频文件路径作为消息内容之一发给模型，让它总结语音里说了什么。
-
-```python
-from langchain.chat_models import ChatOpenAI
-from langchain.schema import HumanMessage
-
-llm = ChatOpenAI(model="gpt-4o")
-
-msg = HumanMessage(
-    content=[
-        {"type": "text", "text": "请帮我总结这段语音的主要内容"},
-        {"type": "input_audio", "input_audio": "file://path/to/audio.mp3"},
-    ]
-)
-
-response = llm.invoke([msg])
-print(response.content)
-```
-
-> 可以与 Whisper（OpenAI 开源的语音转文字模型）或第三方语音识别模型结合，实现「音频 → 文字 → 语义分析」的完整流水线。
-
-------
-
-### **4️⃣ 多输入融合（文本 + 图像 + 数据）**
-
-例如：输入一张截图 + 一段描述 + 一张表格数据，请模型帮你生成报告。
-
-> 这段代码做什么：把图表图片和文字表格数据同时传给模型，让它综合两种来源写一段分析。
-
-```python
-from langchain.schema import HumanMessage
-
-msg = HumanMessage(content=[
-    {"type": "text", "text": "根据图片和表格，写一段简短的分析"},
-    {"type": "image_url", "image_url": "https://example.com/chart.png"},
-    {"type": "text", "text": "表格数据：\n年份, 销售额\n2023, 1200\n2024, 1600"},
-])
-```
-
-这种"多通道输入"就是多模态链路的典型做法——就像同时递给分析师一张图和一份表格，让他综合判断。
-
-LangChain 的 **LCEL** 可以很方便地封装这些输入输出。
-
-------
-
-### **5️⃣ 结合 LangChain 工具的多模态场景**
-
-| **模态**    | **工具 / 模型**                  | **常见用途**        |
-| ----------- | -------------------------------- | ------------------- |
-| 图像 → 文本 | GPT-4o, Claude 3, Gemini Vision  | 图片理解、OCR       |
-| 文本 → 图像 | DALL-E, Stable Diffusion         | 生成图片            |
-| 音频 → 文本 | Whisper, OpenAI Audio API        | 语音识别            |
-| 文本 → 语音 | TTS API                          | 语音输出            |
-| 文件输入    | DocumentLoader（PDF、CSV、DOCX） | 文件问答 / 知识抽取 |
-
-------
-
-## **⚙️ 二、自定义输出（Structured / Controlled Output）**
-
-模型输出如果只是纯文本，很难被后续系统直接利用——就像你让同事给你一份数据，他用一大段话描述，你没法直接塞进数据库。LangChain 提供了多个层级的"结构化输出"能力，帮你把模型的回答变成可以直接用的格式。
-
-------
-
-### **1️⃣ 最简单：StrOutputParser**
-
-> 这段代码做什么：搭一条最简单的链——提示词 → 模型 → 把输出当纯文本返回。
-
-```python
-from langchain.prompts import ChatPromptTemplate
-from langchain.chat_models import ChatOpenAI
-from langchain.schema.output_parser import StrOutputParser
-
-prompt = ChatPromptTemplate.from_template("写一句描述猫的句子")
-chain = prompt | ChatOpenAI(model="gpt-4o") | StrOutputParser()
-print(chain.invoke({}))
-```
-
-> `StrOutputParser`（字符串输出解析器，把模型响应对象直接转成普通字符串）是最轻量的选择，输出是纯文本，适合不需要进一步解析的场景。
-
-------
-
-### **2️⃣ 结构化输出：JSON / Pydantic**
-
-LangChain 的 `StructuredOutputParser`（结构化输出解析器，根据你定义的字段模板，把模型回答解析成字典）和 `PydanticOutputParser` 是关键。
-
-#### **示例（JSON 结构输出）**
-
-> 这段代码做什么：先定义你想要哪些字段，让解析器生成"请按这个格式回答"的指令，再把指令注入提示词，最终把模型输出解析成 Python 字典。
-
-```python
-from langchain.prompts import ChatPromptTemplate
-from langchain.output_parsers import StructuredOutputParser, ResponseSchema
-
-response_schemas = [
-    ResponseSchema(name="name", description="宠物的名字"),
-    ResponseSchema(name="species", description="宠物的种类"),
+```text
+一条发给大模型的消息 content = [
+  { type: "text",       text: "帮我看看这张报错截图和下面这段日志，问题出在哪？" },
+  { type: "image_url",  image_url: "https://.../error-screenshot.png" },
+  { type: "text",       text: "控制台日志：TypeError: Cannot read properties of undefined..." }
 ]
-
-parser = StructuredOutputParser.from_response_schemas(response_schemas)
-format_instructions = parser.get_format_instructions()
-
-prompt = ChatPromptTemplate.from_template(
-    "请用JSON格式回答以下问题：\n{format_instructions}\n问题: 描述你理想的宠物。"
-)
-
-chain = prompt | ChatOpenAI(model="gpt-4o") | parser
-print(chain.invoke({"format_instructions": format_instructions}))
 ```
 
-**关键点解释：**
-- `get_format_instructions()` 会自动生成一段"请按以下 JSON 格式回答..."的指令，不用手写
-- 解析器把模型的文字输出自动转成 Python 字典
+### 真实业务场景举例
 
-输出示例：
+| 业务场景 | 喂给模型的组合输入 | 实际效果 |
+| --- | --- | --- |
+| **智能客服售后** | 用户文字“快递压坏了” + 商品破损照片 | 模型直接看图判断是否真的破损、是否符合秒退条件 |
+| **数据报表解读** | 折线图截图 + CSV 原始数据片段 | 综合图表趋势和具体数值，自动写一段周报分析 |
+| **语音工单录入** | 客户 30 秒语音（先过 Whisper 转文字或直接音频模型） | 自动总结诉求并提取订单号 |
 
-```json
-{"name": "喵喵", "species": "猫"}
-```
+**好处**：不管底层换 GPT-4o、Gemini 还是本地多模态模型，LangChain 帮你把消息格式统一了，换模型基本只需改个模型名。
 
-------
+---
 
-### **3️⃣ Pydantic 模型输出（强类型结构）**
+## 二、自定义输出：别让模型吐“散文”，让它吐“接口数据”
 
-> 这段代码做什么：用 Pydantic 定义一个有字段类型约束的数据类，让模型输出直接映射成这个对象，后续可以直接用 `result.price` 这样的方式取值。
+如果你让模型分析一条商品描述，它默认会客气地回你一大段话：“您好！根据您的描述，这是一款售价 399 元的蓝牙耳机……”——**人看挺舒服，但你的前端组件和后端数据库根本没法直接用！**
 
-```python
-from pydantic import BaseModel, Field
-from langchain.output_parsers import PydanticOutputParser
-from langchain.prompts import ChatPromptTemplate
-from langchain.chat_models import ChatOpenAI
+LangChain 用 **OutputParser（输出解析器）** 解决这件事，按严格程度分 4 档：
 
-class ProductInfo(BaseModel):
-    name: str = Field(description="商品名称")
-    price: float = Field(description="价格")
-    category: str = Field(description="类别")
+| 解析方式 | 大白话干嘛用的 | 前端开发类比 | 适用场景 |
+| --- | --- | --- | --- |
+| **StrOutputParser** | 去掉模型响应里的元数据外壳，只拿纯文本 | `res.data.text` | 普通聊天、写文章、摘要 |
+| **StructuredOutputParser** | 规定好几个字段名和说明，让模型吐出 JSON 字典 | 普通 JSON 接口返回 | 简单的标签提取、意图分类 |
+| **PydanticOutputParser / `with_structured_output`** | 用强类型定义字段和类型校验（如价格必须是数字、枚举只能三选一） | **TypeScript Interface + Zod 校验** | **生产级开发首选**，防模型胡乱改字段名或把数字写成“三百九十九” |
+| **自定义 BaseOutputParser** | 自己写解析规则（比如专门从回复里抠出 Markdown 代码块） | 自定义 Axios Response Interceptor | 特殊格式清洗 |
 
-parser = PydanticOutputParser(pydantic_object=ProductInfo)
-prompt = ChatPromptTemplate.from_template(
-    "根据描述生成商品信息。\n{format_instructions}\n描述：{desc}"
-)
+### 实战实例：把“多模态输入 + 结构化输出”串成一条流水线
 
-chain = prompt | ChatOpenAI(model="gpt-4o") | parser
-result = chain.invoke({
-    "desc": "一款售价399元的蓝牙耳机，适合运动使用。",
-    "format_instructions": parser.get_format_instructions(),
-})
+**场景**：电商客服收到一张买家拍的**快递面单照片**，想自动提取运单信息填进售后表单。
 
-print(result)
-```
-
-**关键点解释：**
-- `Pydantic`（Python 的数据验证库，能自动检查字段类型是否正确）帮你保证 `price` 一定是浮点数，不会出现模型回了个字符串"三百九十九"导致后续报错的情况
-
-> 输出是一个 `ProductInfo` 对象，可直接用于数据库写入或 API 响应，不需要再手动解析。
-
-------
-
-### **4️⃣ 自定义输出逻辑（自定义 Parser）**
-
-如果内置解析器不够用，你可以继承 `BaseOutputParser`（基础输出解析器，所有解析器的父类）来定义任意解析逻辑：
-
-> 这段代码做什么：自定义一个解析器，专门从模型输出中把代码块（被三个反引号包裹的部分）提取出来，去掉多余的文字。
-
-```python
-from langchain.schema import BaseOutputParser
-
-class CodeBlockParser(BaseOutputParser):
-    def parse(self, text: str):
-        code = text.split("```")[1] if "```" in text else text
-        return code.strip()
-
-parser = CodeBlockParser()
-```
-
-然后放入 LCEL 管道中：
-
-```python
-chain = prompt | ChatOpenAI(model="gpt-4o") | parser
-```
-
-**关键点解释：**
-- 只要实现 `parse(self, text)` 方法，返回你想要的任意格式，就能无缝接入 LCEL 管道，非常灵活
-
-------
-
-### **5️⃣ 结合多模态输出（例如图像描述结构化）**
-
-输入图像 → 输出结构化 JSON（如检测结果）
-
-> 这段代码做什么：把图片和格式指令一起传给模型，让它不只是"描述图片"，而是按照指定 JSON 字段（物体列表、场景描述）来输出，方便后续程序处理。
-
-```python
-prompt = ChatPromptTemplate.from_template(
-    "分析图片中的物体并输出JSON：{format_instructions}"
-)
-
-response_schemas = [
-    ResponseSchema(name="objects", description="检测到的物体列表"),
-    ResponseSchema(name="scene", description="场景描述"),
-]
-parser = StructuredOutputParser.from_response_schemas(response_schemas)
-
-msg = {
-    "type": "image_url",
-    "image_url": "https://example.com/street.jpg"
+```text
+输入：面单照片 + 文字“请提取快递信息”
+   ↓ 交给多模态大模型（如 GPT-4o / Gemini）
+   ↓ 绑定强类型结构约束（快递公司、运单号、收件人、是否破损）
+输出（严格 JSON，前端直接回填表单）：
+{
+  "carrier": "顺丰速运",
+  "tracking_number": "SF1234567890",
+  "recipient": "张**",
+  "package_damaged": true
 }
-
-chain = (prompt | ChatOpenAI(model="gpt-4o") | parser)
-print(chain.invoke({"format_instructions": parser.get_format_instructions(), "image": msg}))
 ```
 
-------
+如果把这条流程用 LCEL 管道写出来，就是非常清爽的一行：`提示词模板 | 多模态模型 | 结构化解析器`。
 
-## **🧠 三、LCEL 流式组合（多模态 + 自定义输出）**
+---
 
-用 LCEL 可以像 Unix 管道（`|` 符号把命令串起来，前一个的输出自动变后一个的输入）一样，把整个流程串成一行：
+## 三、工程落地避坑提示
 
-> 输入 → 多模态融合 → 模型 → 输出解析 → 返回结构
+1. **优先用模型原生的结构化输出（`with_structured_output`）**：老办法是靠提示词苦口婆心求模型“请务必只输出 JSON，不要加 ```json”，偶尔还是会翻车；现在主流模型支持原生 JSON Schema 模式，稳定性高得多。
+2. **图片别无脑传超大图**：几 MB 的原图直接塞进去又慢又烧 Token，上传前先在前端或网关压到合适分辨率（如长边 1024px 左右）。
+3. **一定做好解析失败兜底**：哪怕用了强类型校验，极端情况下模型仍可能漏字段，外层记得包一层异常重试或降级提示。
 
-> 这段代码做什么：把多模态消息（文字 + 图片）塞进一个完整的 LCEL 链，经过模型处理后自动以纯文本形式返回结果。
-
-```python
-from langchain.schema import HumanMessage
-from langchain.prompts import ChatPromptTemplate
-from langchain.chat_models import ChatOpenAI
-from langchain.output_parsers import StrOutputParser
-
-prompt = ChatPromptTemplate.from_template("描述图片内容。")
-model = ChatOpenAI(model="gpt-4o")
-parser = StrOutputParser()
-
-workflow = prompt | model | parser
-
-msg = HumanMessage(content=[
-    {"type": "text", "text": "请描述这张图片"},
-    {"type": "image_url", "image_url": "https://example.com/cat.png"}
-])
-
-result = workflow.invoke({"input": msg})
-print(result)
-```
-
-**关键点解释：**
-- `prompt | model | parser` 这一行就是整个工作流，每个 `|` 代表数据流向下一步，改任何一环不影响其他环节，维护起来非常清爽
-
-------
-
-## **📊 四、实际工程场景建议**
-
-| **场景**      | **输入模态** | **输出格式**    | **推荐方案**           |
-| ------------- | ------------ | --------------- | ---------------------- |
-| 智能问答      | 文本         | Markdown / JSON | StructuredOutputParser |
-| 图像理解      | 图像 + 文本  | JSON            | ChatOpenAI(gpt-4o)     |
-| 文件摘要      | 文本 + 文件  | 段落 / 列表     | LCEL + StrOutputParser |
-| 语音助理      | 音频 + 文本  | 纯文本 / JSON   | Whisper + ChatOpenAI   |
-| Agent工具调用 | 文本         | Pydantic结构    | PydanticOutputParser   |
-
-------
-
-## **✅ 总结对照表**
-
-| **功能**     | **核心模块**                                       | **关键点**              |
-| ------------ | -------------------------------------------------- | ----------------------- |
-| 多模态输入   | `HumanMessage(content=[{"type":...}])`             | 支持 text, image, audio |
-| 多模态模型   | `ChatOpenAI(gpt-4o)`、Claude 3                     | Vision 模型             |
-| 自定义输出   | `StructuredOutputParser`, `PydanticOutputParser`   | 结构化 JSON             |
-| 自定义解析器 | 继承 `BaseOutputParser`                            | 处理特定格式            |
-| 流式组合     | LCEL（`prompt \| model \| parser`）                | 管道式串联              |
+> **一句话速记**：多模态靠把消息写成 **“文字+图片+音频数组”**，结构化输出靠 **Pydantic/Schema 锁死 JSON 字段**——两者用 LCEL 一串，AI 就能直接当靠谱的业务接口用。

@@ -1,312 +1,66 @@
-# LangGraph如何快速构建agent 工作流
+# LangGraph 如何快速构建 Agent 工作流
 
+> **一句话大白话**：用 LangGraph 搭一个能干活的 Agent，不需要背一堆复杂 API，核心套路永远只有 **4 步：定好全局状态 → 写几个干活的节点函数 → 用边把节点连成带分支的流程图 → 编译运行**。
 
+---
 
-------
+## 一、用一个实战例子走通全流程：会算账的智能小助手
 
+假设我们要搭一个最小可运行的 Agent：用户发来一句话，如果是普通聊天就直接回复；如果里面包含算术需求（比如“帮我算一下 3+4”），就先调计算器工具算出精准结果，再组织人话回复。
 
+### 第 1 步：设计全局状态（State）
+先想清楚整个流程里需要传来传去哪些数据（就像前端建 Pinia Store）：
+* `messages`：聊天记录列表（设为自动追加模式，新消息自动接在后面）；
+* `tool_result`：存工具算出来的中间结果。
 
+### 第 2 步：把活拆成 3 个独立节点（Node）
+每个节点只干一件单一的事，读 State → 处理 → 返回要更新的字段：
+1. **决策节点（`agent_node`）**：看一眼用户最新说的话，判断“这事需不需要动用工具？”（真实项目里通常由大模型的 Tool Calling 自动判断）。
+2. **工具节点（`tool_node`）**：负责真正去干活（比如提取算式算出结果 `7`，写进 `state.tool_result`）。
+3. **回复节点（`respond_node`）**：把工具结果和上下文整理成通顺的自然语言回复，写进 `messages`。
 
+### 第 3 步：连线拼装流程图（StateGraph）
 
-## **🧩 一、核心理念：LangGraph 中的 Agent 是「有状态的工作流」**
-
-
-
-传统的 LangChain Agent 是：
-
-> Prompt → LLM → 解析意图 → 调用工具 → 返回结果（一次性流程）
-
-LangGraph 版 Agent 是：
-
-> **带状态的循环图结构**：Agent 可以持续对话、记忆上下文、动态调用工具、根据条件跳转或结束。
-
-这让它更接近“真正的智能体系统”，而不是一次性问答。
-
-
-
-------
-
-
-
-## **🚀 二、快速上手示例：一个最小可运行的 Agent 工作流**
-
-
-
-下面这个例子展示一个简单的 **LangGraph Agent**，
-
-它能：
-
-- 读取用户输入
-- 调用 LLM 决策是否调用工具
-- 执行工具（计算器）
-- 输出最终结果
-
-
-
-------
-
-
-
-### **1️⃣ 安装依赖**
-
-```
-pip install langchain langgraph openai
+```text
+[START]
+   ↓
+[agent_node 决策节点]
+   ↓ (条件边：需要用工具吗？)
+   ├── 需要 ──→ [tool_node 计算工具] ──→ [respond_node 组织回复] ──→ [END]
+   └── 不需要 ────────────────────────→ [respond_node 组织回复] ──→ [END]
 ```
 
+### 第 4 步：编译并运行（`compile` → `invoke`）
+输入：`{"messages": [{"role": "user", "content": "请帮我计算 3+4"}]}`
+流转过程：`START` → `agent_node`（识别需要计算）→ `tool_node`（算出 `7`）→ `respond_node`（生成“计算结果是：7”）→ `END`。
 
+---
 
-------
+## 二、真实业务里，怎么把小 Demo 扩成生产级 Agent？
 
+上面这个最小骨架跑通后，加新能力就像往流程图里插新模块一样简单：
 
+| 想加什么能力 | 在图里怎么改（大白话） | 实战举例 |
+| --- | --- | --- |
+| **多工具循环调用** | 把 `tool_node` 后面连一条边**指回 `agent_node`** | 先查订单号 → 回到大脑一看还没查物流 → 再调物流工具 → 齐全后再回复 |
+| **接入 RAG 知识库** | 新增一个 `retriever_node` 查向量库，结果写入 `state.docs` | 客服先搜售后手册，再结合手册回答 |
+| **敏感操作人工审核** | 在高危工具前加一道暂停检查点（Interrupt） | 退款金额超过 500 元时暂停，等主管审批通过再继续 |
+| **多轮记忆与持久化** | 编译时挂上 Redis/PostgreSQL Checkpointer | 用户隔天回来继续聊，无缝衔接上次进度 |
+| **可视化排错** | 接上 LangSmith 监控 | 每次跑完都能在网页上看清走了哪条分支、每步 State 怎么变的 |
 
-### **2️⃣ 定义状态结构**
+---
 
-LangGraph 的核心是 **状态（State）** —— 存储对话历史、意图、工具结果等。
+## 三、推荐的项目目录拆法（工程化落地）
 
-```
-from typing import TypedDict, Annotated
-from langgraph.graph.message import add_messages
+当你的 Agent 节点超过 5 个时，别全塞在一个文件里，按职责拆开最清爽（和前端按 `store / components / api / router` 分目录一个思路）：
 
-class AgentState(TypedDict):
-    messages: Annotated[list, add_messages]
-    tool_result: str
-```
-
-
-
-- messages：保存用户与AI的对话历史。
-- tool_result：存储工具调用的输出结果。
-
-
-
-------
-
-
-
-### **3️⃣ 定义节点函数（每个节点 = 一个动作）**
-
-#### **(a) 模型节点：决定下一步做什么**
-
-
-
-```
-from langchain_openai import ChatOpenAI
-
-llm = ChatOpenAI(model="gpt-4o-mini")
-
-def agent_node(state: AgentState):
-    messages = state["messages"]
-    user_input = messages[-1]["content"]
-
-    # 简单决策逻辑
-    if "计算" in user_input:
-        next_node = "tool"
-    else:
-        next_node = "respond"
-
-    ai_message = llm.invoke(messages)
-    return {"messages": [ai_message]}, next_node
+```text
+agent_app/
+├── state.py          # 全局 State 类型定义（类似 store）
+├── nodes/            # 各个业务节点函数（意图识别、检索、回复等）
+├── tools/            # 外部工具（查订单、查数据库、搜索 API）
+├── workflow.py       # 拼装节点与边、编译 StateGraph（类似 router）
+└── main.py           # FastAPI 对外接口入口
 ```
 
-
-
-------
-
-
-
-#### **(b) 工具节点**
-
-
-
-```
-def tool_node(state: AgentState):
-    import re
-    user_msg = state["messages"][-1]["content"]
-    expr = re.findall(r"\d+[\+\-\*\/]\d+", user_msg)
-    if expr:
-        result = str(eval(expr[0]))
-    else:
-        result = "无法计算"
-    return {"tool_result": result, "messages": [{"role": "tool", "content": result}]}
-```
-
-
-
-------
-
-
-
-#### **(c) 响应节点**
-
-
-
-```
-def respond_node(state: AgentState):
-    tool_result = state.get("tool_result", "")
-    messages = state["messages"]
-    if tool_result:
-        reply = f"计算结果是：{tool_result}"
-    else:
-        reply = "好的，我明白你的问题。"
-    return {"messages": [{"role": "ai", "content": reply}]}
-```
-
-
-
-------
-
-
-
-### **4️⃣ 构建图结构（StateGraph）**
-
-
-
-```
-from langgraph.graph import StateGraph, START, END
-
-graph = StateGraph(AgentState)
-
-# 注册节点
-graph.add_node("agent", agent_node)
-graph.add_node("tool", tool_node)
-graph.add_node("respond", respond_node)
-
-# 设置边
-graph.add_edge(START, "agent")
-graph.add_conditional_edges(
-    "agent",
-    lambda state, next_node: next_node,
-    {
-        "tool": "tool",
-        "respond": "respond"
-    }
-)
-graph.add_edge("tool", "respond")
-graph.add_edge("respond", END)
-
-agent_graph = graph.compile()
-```
-
-
-
-------
-
-
-
-### **5️⃣ 运行工作流**
-
-
-
-```
-result = agent_graph.invoke({
-    "messages": [{"role": "user", "content": "请帮我计算3+4"}]
-})
-print(result["messages"][-1]["content"])
-```
-
-输出：
-
-```
-计算结果是：7
-```
-
-✅ 这就是一个完整的 LangGraph Agent 工作流：
-
-LLM 负责“决策”，Graph 控制“流程”，State 保存“记忆”。
-
-
-
-------
-
-
-
-## **🧠 三、LangGraph Agent 的底层逻辑（简要原理）**
-
-
-
-| **模块**                | **功能**                           | **对应你写的代码**                  |
-| ----------------------- | ---------------------------------- | ----------------------------------- |
-| **StateGraph**          | 流程编排（定义节点、边、条件）     | graph.add_node(), add_edge()        |
-| **State**               | 保存状态（上下文、记忆、工具结果） | AgentState                          |
-| **Node Function**       | 每个节点的执行逻辑                 | agent_node, tool_node, respond_node |
-| **Conditional Edge**    | 控制流转方向（基于状态）           | add_conditional_edges()             |
-| **Executor / invoke()** | 运行流程，驱动状态更新             | graph.invoke()                      |
-
-LangGraph 本质上是一个“可持久化的状态机执行引擎”，
-
-相比 LangChain 的“线性调用链”，它能：
-
-- 保持上下文状态；
-- 支持分支 / 回环；
-- 在任何节点暂停 / 恢复。
-
-
-
-------
-
-
-
-## **⚙️ 四、拓展方向：让 Agent 更智能**
-
-
-
-| **功能**      | **实现方式**                                     | **示例**                      |
-| ------------- | ------------------------------------------------ | ----------------------------- |
-| 多工具        | 在 agent_node 中调用 Tool Selector（或函数路由） | 多工具并发执行                |
-| 记忆          | 将 AgentState 接入向量数据库                     | 结合 RAG                      |
-| 多 Agent 协作 | 定义多个 Agent 节点并建立循环                    | 类似群聊式决策                |
-| 人类介入      | 在节点中添加“人工审核”条件                       | 审核后再恢复执行              |
-| 长期执行      | 状态持久化（如 Redis、SQLite）                   | .save_state() / .load_state() |
-
-
-
-------
-
-
-
-## **🧩 五、项目架构建议（实际工程中）**
-
-
-
-```
-/agent_app
-├── agents/
-│   ├── reasoning_agent.py
-│   ├── retriever_agent.py
-│   └── responder_agent.py
-├── tools/
-│   ├── calculator.py
-│   └── search_api.py
-├── state.py
-├── workflow.py
-├── config.py
-└── main.py
-```
-
-这种分层结构能让你后期轻松扩展多 Agent、多工具、外部服务（数据库 / 搜索 / LangSmith 监控）。
-
-
-
-------
-
-
-
-## **📈 六、结合 LangSmith 做链路可视化监控**
-
-
-
-LangGraph 与 LangSmith 无缝集成，只需：
-
-```
-from langsmith import Client
-client = Client()
-graph = StateGraph(AgentState, client=client)
-```
-
-你就能：
-
-- 查看每个节点执行日志；
-- 跟踪状态变化；
-- 分析延迟瓶颈；
-- 可视化整个 Agent 决策流程。
-
+> **一句话速记**：搭 LangGraph Agent = **定 State（数据结构）+ 写 Node（拆步骤）+ 连 Edge（控分支与循环）**，把大模型的不可控装进清晰可控的流程图里。

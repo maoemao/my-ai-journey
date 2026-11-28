@@ -1,199 +1,47 @@
-# LangChain自定义Callback组件
+# LangChain 自定义 Callback 组件
 
-下面我给你一份 **LangChain 自定义 Callback 组件高阶指南**，直击企业级大模型应用开发痛点，涵盖设计理念、实现方式、最佳实践以及实战案例。你作为程序员，可以直接上手写代码。
+> **一句话大白话**：LangChain 里的 **Callback（回调）**，说白了就是**前端再熟悉不过的“生命周期钩子 + 事件监听器”**——在模型开始吐字、每吐出一个新字、检索文档、或者链路报错的瞬间，自动触发你挂上去的埋点逻辑，完全不用把业务代码写得乱七八糟。
 
-------
+---
 
-# 🚀 一、Callback 的核心作用
+## 一、用前端视角秒懂 Callback
 
-在 LangChain 中，Callback = **事件监听器 / 钩子函数**，用于监控和扩展 LLM、Agent、Retriever、Chain 的行为。
+做前端写过 Axios 拦截器、React/Vue 生命周期或埋点 SDK 吧？LangChain 的 Callback 干的是一模一样的事：
 
-作用：
+| 前端概念 | LangChain Callback 对应钩子 | 触发时机（大白话） |
+| --- | --- | --- |
+| `onBeforeRequest` | `on_llm_start` / `on_chain_start` | 准备发请求给大模型 / 整条链路刚开始跑 |
+| `SSE onMessage` | `on_llm_new_token` | 大模型每吐出**一个新字（Token）**就触发一次 |
+| `onResponse` | `on_llm_end` / `on_chain_end` | 大模型生成完毕 / 链路跑完拿到最终结果 |
+| `onSearch` | `on_retriever_start` / `on_retriever_end` | 刚去查知识库 / 刚从知识库捞回文档片段 |
+| `onError` | `on_llm_error` / `on_tool_error` | 模型超时、限流或工具报错 |
 
-1. **训练/推理监控**
-   - token 生成、log probabilities、completion stats
-2. **日志记录**
-   - 对请求/响应做统一监控
-3. **自定义行为**
-   - 在每次 LLM 调用、Retriever 检索、Agent 执行前后插入逻辑
-4. **性能优化**
-   - 统计 latency、token usage
-5. **调试与可视化**
-   - 与 Weights & Biases、TensorBoard 集成
+**最大的好处**：业务链路只管写核心问答逻辑，日志、计费、流式推送、安全审计全通过 `callbacks=[...]` 插件式挂上去，互不污染。
 
-> Callback 是 LangChain 可扩展能力的核心，企业级应用几乎必用。
+---
 
-------
+## 二、4 个最实用的生产落地场景
 
-# 🧱 二、Callback 基本结构
+### 1. 打字机流式推送（给前端 SSE 用）
+在 `on_llm_new_token` 钩子里，模型每吐一个字，你就立刻通过 WebSocket 或 SSE 推给前端页面，用户不用干等 10 秒才看到整段回复。
 
-LangChain 提供了 **BaseCallbackHandler** 基类：
+### 2. 耗时统计与 Token 账单监控
+* 在 `on_llm_start` 记下开始时间；
+* 在 `on_llm_end` 算出本次耗时、消耗了多少 Token，顺手推给公司的 Prometheus / Grafana 或写进日志表。
+* **实战价值**：月底老板问“这个月 AI 接口费怎么飙升了”，你一眼就能查出是哪个业务线、哪个接口烧的钱。
 
-```python
-from langchain.callbacks.base import BaseCallbackHandler
+### 3. 知识库检索质量审计
+在 `on_retriever_end` 里把“用户问了啥 + 检索回来的 5 段原文”记下来。以后客服答歪了，翻日志立刻能分清是**知识库没搜到**还是**大模型理解错了**。
 
-class MyCallbackHandler(BaseCallbackHandler):
-    def on_llm_start(self, serialized, prompts, **kwargs):
-        print("LLM 开始调用:", prompts)
+### 4. 实时内容安全拦截
+在 `on_llm_new_token` 拼装输出时，一旦检测到敏感词或泄露了内部字段，可以立刻中断输出并换成兜底提示语。
 
-    def on_llm_new_token(self, token, **kwargs):
-        print("生成 token:", token)
+---
 
-    def on_llm_end(self, response, **kwargs):
-        print("LLM 调用结束:", response)
+## 三、多插件串联与使用小贴士
 
-    def on_chain_start(self, serialized, inputs, **kwargs):
-        print("Chain 开始:", inputs)
+* **像中间件一样叠加**：`callbacks=[性能统计插件, 检索日志插件, 敏感词审计插件]`，可以同时挂多个，按顺序互不干扰地执行。
+* **异步场景用 Async Callback**：如果服务端是 FastAPI 异步流式接口，记得用异步版回调（`AsyncCallbackHandler`），避免写日志阻塞主线程。
+* **别在钩子里干重活**：日志上报、写数据库尽量异步丢队列，别因为监控挂了把用户的正常对话也卡死。
 
-    def on_chain_end(self, outputs, **kwargs):
-        print("Chain 结束:", outputs)
-```
-
-> 核心方法：`on_llm_start`, `on_llm_new_token`, `on_llm_end`, `on_chain_start`, `on_chain_end` 等
-
-------
-
-# 🔧 三、自定义 Callback 场景示例
-
-## 1️⃣ Token 级实时日志
-
-```python
-class TokenLoggerCallback(BaseCallbackHandler):
-    def on_llm_new_token(self, token, **kwargs):
-        print(token, end="", flush=True)
-```
-
-适合：
-
-- 流式生成展示
-- ChatGPT/DeepSeek 实时 token 输出
-
-------
-
-## 2️⃣ LLM 调用计数与性能监控
-
-```python
-import time
-
-class PerfMonitorCallback(BaseCallbackHandler):
-    def on_llm_start(self, serialized, prompts, **kwargs):
-        self.start_time = time.time()
-
-    def on_llm_end(self, response, **kwargs):
-        duration = time.time() - self.start_time
-        print(f"LLM 调用耗时: {duration:.2f}s, token数: {len(response['generation'][0]['text'])}")
-```
-
-用途：
-
-- 性能分析
-- Token 计费预估
-- 监控慢请求
-
-------
-
-## 3️⃣ 与 RAG 检索结合
-
-```python
-class RetrieverLoggerCallback(BaseCallbackHandler):
-    def on_retriever_start(self, serialized, query, **kwargs):
-        print(f"检索 query: {query}")
-
-    def on_retriever_end(self, results, **kwargs):
-        print(f"检索到文档: {len(results)} 条")
-```
-
-> 在大型企业知识库中可用于审计检索效果。
-
-------
-
-# 🛠 四、如何注册 Callback
-
-```python
-from langchain.llms import OpenAI
-from langchain.chains import LLMChain
-from langchain.prompts import PromptTemplate
-
-llm = OpenAI(temperature=0)
-prompt = PromptTemplate(input_variables=["text"], template="请总结: {text}")
-chain = LLMChain(llm=llm, prompt=prompt)
-
-callback = TokenLoggerCallback()
-chain.run("LangChain 自定义 Callback 示例", callbacks=[callback])
-```
-
-> 注意：`callbacks` 支持列表，可以同时注册多个 Callback
-
-------
-
-# 🔥 五、生产级高级技巧
-
-1. **Callback 链式处理**
-   - 多个 Callback 按顺序执行 → 日志 + 性能 + 监控同时处理
-2. **异步 Callback**
-   - 支持 async 方法，适合流式 token / Agent 执行
-3. **事件过滤**
-   - 只监听 LLM 或 Chain 或 Retriever，减少性能开销
-4. **集成监控平台**
-   - Weights & Biases、Prometheus、Grafana → Callback 输出数据直接上报
-5. **安全审计**
-   - 对敏感文档检索或生成过程做审计日志
-6. **自定义流控**
-   - Callback 可以在 `on_llm_new_token` 里动态拦截/修改 token
-
-------
-
-# 🧩 六、全功能 Callback 示例（综合示范）
-
-```python
-class FullFeatureCallback(BaseCallbackHandler):
-    def __init__(self):
-        self.start_time = None
-        self.tokens = []
-
-    def on_llm_start(self, serialized, prompts, **kwargs):
-        self.start_time = time.time()
-        print("LLM 开始调用")
-
-    def on_llm_new_token(self, token, **kwargs):
-        self.tokens.append(token)
-
-    def on_llm_end(self, response, **kwargs):
-        duration = time.time() - self.start_time
-        print(f"LLM 完成, 总 token数: {len(self.tokens)}, 耗时: {duration:.2f}s")
-        print("生成内容:", "".join(self.tokens))
-        self.tokens = []
-
-    def on_chain_start(self, serialized, inputs, **kwargs):
-        print("Chain 开始执行:", inputs)
-
-    def on_chain_end(self, outputs, **kwargs):
-        print("Chain 执行结束:", outputs)
-```
-
-使用：
-
-```python
-callback = FullFeatureCallback()
-chain.run("写一段LangChain Callback示例代码", callbacks=[callback])
-```
-
-> 你会得到 **流式 token 输出 + 总 token 统计 + Chain 输入输出日志**
-
-------
-
-# 🧠 七、总结建议
-
-- Callback = **企业级监控 + 性能分析 + 流式输出 + 安全审计**
-- 生产系统建议：
-  1. **Token 流式日志**
-  2. **性能统计**
-  3. **检索日志**
-  4. **多 Callback 链式组合**
-- 高阶用法：
-  - 异步
-  - 自定义拦截 token / query
-  - 上报监控平台
-
-------
-
+> **一句话速记**：Callback = **AI 链路的生命周期钩子与埋点中间件**，把流式吐字、耗时计费、检索审计和业务代码彻底解耦。

@@ -1,169 +1,47 @@
-# LangGraph子图可控性
+# LangGraph 子图可控性（SubGraph）
 
-下面我给你一份 **工程级、实用的《LangGraph 子图（SubGraph）可控性指南》**，帮你理解和落地如何在复杂工作流中管理子图执行、路由控制、状态共享和中断恢复。
+> **一句话大白话**：当你的工作流膨胀到二三十个节点时，全画在一张大图里根本没法维护。**子图（SubGraph）就是把其中一块完整业务封装成前端最熟悉的“可复用子组件”**——它有自己独立的内部状态（Local State），对外只暴露干净的输入（Props）和输出（Emit），还能单独存档、单独流式输出和单独触发人工暂停！
 
-------
+---
 
-# 🚀 一、LangGraph 子图（SubGraph）是什么？
+## 一、用前端组件思维，30 秒看懂子图
 
-在 LangGraph 中：
+写 React/Vue 时，你绝不会把首页、购物车、支付弹窗的 2000 行代码全写在一个 `App.vue` 里，而是拆成独立子组件。LangGraph 里的子图完全是同一个思路：
 
-- **子图（SubGraph） = 独立可执行的 Graph，可以嵌入到主 Graph 中作为节点执行**
-- 支持自己的 State、节点、Edge
-- 可以和主图共享 State 或部分 State
-- 可以独立 checkpoint、流式执行、HITL 中断
+| 前端子组件概念 | LangGraph 子图对应机制 | 带来的好处 |
+| --- | --- | --- |
+| **子组件（Child Component）** | **SubGraph** | 把一个完整流程（如“RAG 检索+精排+改写”）打包成一个独立节点嵌入主图 |
+| **Props / Emit（数据隔离）** | **局部 State vs 全局 State** | 子图内部折腾的中间草稿、重试次数不污染主图，只把最终结果交回主图 |
+| **组件复用** | 多个主图直接挂载同一个 SubGraph | “售后退货子图”既可以给客服主图用，也可以给订单管理主图用 |
+| **独立报错/弹窗** | 子图内支持独立的 **Checkpoint / Interrupt / Streaming** | 子图跑到一半暂停等人工确认，完全不影响主图其他分支，确认后原地恢复 |
 
-作用：
+---
 
-- 拆分复杂任务 → 可复用模块化
-- 复杂 ReAct / RAG 工作流 → 每个子流程独立可控
-- 支持多代理协作 → 每个代理可以是一个子图
-- 支持断点续跑 → 子图可单独 resume
+## 二、实战场景：主图怎么管住子图？
 
-------
+假设你在做一套**企业级智能客服主工作流**，里面有 3 个复杂模块：
+1. **知识库深度检索子图**（包含：问题改写 → 混合检索 → Rerank 精排 → 判断够不够用，不够再查一次）
+2. **订单售后审批子图**（包含：查订单 → 算退款额 → 超过 500 元暂停等主管审批 → 执行退款）
+3. **工单生成子图**
 
-# 🧱 二、子图可控性核心概念
-
-1. **Entry / Exit**
-   - 子图可以定义入口节点和出口节点
-   - 主图调用子图时，只关心入口与出口
-2. **State 管理**
-   - 子图可以共享主图 State
-   - 或使用自己的局部 State（可复用子图）
-3. **Checkpoint 支持**
-   - 子图执行可单独 checkpoint
-   - 主图 checkpoint 会包含子图状态快照
-4. **Interrupt / Send**
-   - 子图内可 HITL 中断，外部通过 send 继续执行
-   - 子图中断不会影响主图未完成节点，可恢复
-5. **Conditional Edge / Router**
-   - 子图出口可以根据内部状态返回不同结果
-   - 主图根据返回值路由到不同节点
-
-------
-
-# 🧠 三、子图可控性的典型使用模式
-
-### 1）模块化 ReAct
-
-- 主图：Planner → 子图 Executor → Critic
-- Executor 子图内部执行 RAG + 工具
-- 子图可单独流式执行、HITL 中断、checkpoint
-
-### 2）多代理协作
-
-- 每个代理对应一个子图
-- 主图只负责路由和状态共享
-- 子图内独立执行 workflow、可复用
-
-### 3）任务拆解与复用
-
-- 主图调用子图执行子任务
-- 子图返回子任务结果
-- 主图根据子图结果动态路由到下一任务
-
-------
-
-# 🧩 四、子图实现示例
-
-## 1）定义子图
-
-```python
-from langgraph.graph import StateGraph, END
-from typing import TypedDict
-
-class SubState(TypedDict):
-    sub_input: str
-    sub_result: str
-
-def sub_node1(state: SubState):
-    # 模拟处理
-    return {"sub_result": f"处理 {state['sub_input']}"}
-
-subgraph = StateGraph(SubState)
-subgraph.add_node("sub_node1", sub_node1)
-subgraph.set_entry_point("sub_node1")
-subgraph.add_edge("sub_node1", END)
+从**主图视角**看，整张图变得极其清爽，只有 4 个框：
+```text
+[START] → [意图路由节点]
+              ├── 问产品/政策 ──→ [知识库检索子图] ──→ [组织回复] → [END]
+              ├── 办退货退款 ──→ [订单售后子图]   ──→ [组织回复] → [END]
+              └── 投诉/复杂问题 → [工单生成子图]   ──→ [组织回复] → [END]
 ```
 
-------
+**可控性体现在哪？**
+* **独立调试**：可以单独运行并测试“知识库检索子图”，不用每次从头跑整套客服流程；
+* **状态不打架**：两个子图里各自都有一个 `retry_count` 变量也不会互相覆盖；
+* **出口可路由**：主图可以根据子图返回的状态（比如 `status: "need_human"`），用条件边动态决定下一步是直接回复还是转接人工。
 
-## 2）主图调用子图
+---
 
-```python
-from typing import TypedDict
+## 三、设计子图的 2 条黄金法则
 
-class MainState(TypedDict):
-    main_input: str
-    subgraph_output: str
+1. **边界要干净**：尽量用“局部 State”隔离脏活累活，主图调用子图时只传它必需的入参，拿回干净的结论字段，就像写好组件 Props 接口一样。
+2. **不要过度拆分**：如果一共就 3～5 个节点，直接放主图里就行；等到出现**逻辑复用、多代理分工（每个 Agent 一个子图）、或者单图超过 8～10 个节点**时再拆子图。
 
-def call_subgraph(state: MainState):
-    # 将主图状态传给子图
-    sub_state = {"sub_input": state["main_input"]}
-    # 执行子图
-    sub_result = subgraph.invoke(sub_state)
-    return {"subgraph_output": sub_result["sub_result"]}
-
-main_graph = StateGraph(MainState)
-main_graph.add_node("call_subgraph", call_subgraph)
-main_graph.set_entry_point("call_subgraph")
-main_graph.add_edge("call_subgraph", END)
-
-app = main_graph.compile()
-```
-
-------
-
-## 3）运行并可控
-
-```python
-out = app.invoke({"main_input": "子任务A"})
-print(out)
-# 输出: {'subgraph_output': '处理 子任务A'}
-```
-
-- 可在子图内部加 checkpoint
-- 可在子图内部中断等待用户输入
-- 子图可独立流式输出 token
-- 子图返回结果后主图继续下一节点
-
-------
-
-# 🔧 五、子图可控性强化技巧
-
-1. **局部 State + 全局 State**
-   - 子图独立管理复杂流程状态
-   - 主图只管理全局变量和路由
-   - 避免状态污染
-2. **Checkpoint**
-   - 子图独立 checkpoint
-   - 主图 checkpoint 可包含子图 snapshot
-   - 支持断点续跑
-3. **Interrupt + Send**
-   - 子图内任意节点可 HITL 中断
-   - send 可从中断点继续执行子图
-   - 主图不受影响
-4. **Conditional Exit / Router**
-   - 子图出口可根据状态返回不同结果
-   - 主图可动态选择下一节点
-   - 支持复杂多代理协作
-5. **流式输出**
-   - 子图节点可流式输出 token / 事件
-   - 主图可汇总多子图输出到前端或日志系统
-
-------
-
-# 🎯 六、总结
-
-**LangGraph 子图可控性 = 可独立执行 + 独立 checkpoint + HITL 中断 + 状态可共享 + 条件路由**。
-
-- **优势**：复杂工作流拆解、任务复用、多代理协作、可恢复执行、可流式输出
-- **核心**：子图是主图的可控模块，支持独立观察、独立中断、独立流式
-- **典型场景**：ReAct workflow、RAG + Tool workflow、多代理任务协作
-
-一句话：
-
-> **子图 = 可控、可复用、可中断、可恢复的模块化智能体执行单元。**
-
-------
-
+> **一句话速记**：LangGraph 子图 = **AI 工作流里的可复用子组件**，内部状态隔离、外部可控路由，且天然继承存档、流式和人工暂停能力。

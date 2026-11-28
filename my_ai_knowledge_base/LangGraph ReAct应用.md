@@ -1,324 +1,56 @@
-# LangGraph ReAct应用
+# LangGraph ReAct 应用指南
 
-下面给你一份 **工程级、可直接用于生产的《LangGraph ReAct（Reason+Act）应用指南》**。
- 重点是：**如何在 LangGraph 中落地一个可控、可观测、可恢复的 ReAct Agent**，并适配 DeepSeek / GPT / 自定义工具链。
+> **一句话大白话**：**ReAct（Reason + Act，边想边干）** 是目前最经典的智能体工作套路——先动脑子想一步，再动手调个工具看看结果，根据结果再想下一步，直到搞定为止。而用 **LangGraph** 来写 ReAct，相当于给这个自由发挥的套路**装上了护栏、刹车和行车记录仪**，真正能放进生产环境跑。
 
-我不会讲学术概念，只讲“怎么写、怎么跑、为什么这么设计”。
+---
 
-------
+## 一、ReAct 到底怎么转圈的？（一眼看懂的实战例子）
 
-# 🚀 一、什么是 ReAct，在 LangGraph 里怎么落地？
+假设用户问智能客服：**“我上个月买的降噪耳机，现在还能保修吗？”**
 
-ReAct = **Reason（推理） + Act（行动）循环**
+ReAct 不会一口气瞎猜，而是像真人客服一样循环推进：
+1. **想（Reason）**：我得先查一下他上个月买的具体是哪款耳机、哪天签收的。
+2. **干（Act）**：调用 `query_orders(user_id)` 工具。
+3. **看结果（Observation）**：拿到结果——“型号 Pro-2，2026年10月15日签收”。
+4. **再想（Reason）**：签收才 1 个多月，我再去查一下 Pro-2 的保修政策确认一下。
+5. **再干（Act）**：调用 `search_kb("Pro-2 保修政策")` 工具。
+6. **看结果（Observation）**：拿到结果——“Pro-2 享 1 年官方质保”。
+7. **最后想（Reason）**：信息齐了，不需要再调工具了，直接组织人话回复用户！
 
-传统 ReAct 结构：
+---
 
-```
-Thought → Action → Observation → Thought → Action → ...
-```
+## 二、在 LangGraph 里怎么把 ReAct 拆成可控流程图？
 
-在 LangChain 里，是 LLM 自由写链式逻辑。
- 在 LangGraph 里，更适合把它变成：
+核心只需要 **2 个主要节点 + 1 个条件路由**，形成一个干净的闭环：
 
-### ✔ 明确的节点
-
-### ✔ 共享状态
-
-### ✔ 条件路由
-
-### ✔ 工具调用节点
-
-### ✔ 中断恢复
-
-也就是一个 **可控的有限状态机版本的 ReAct**。
-
-这比“让 LLM 自己乱跳”强太多，更适合真实生产场景。
-
-------
-
-# 🧩 二、LangGraph ReAct 的最佳拆解结构
-
-推荐你把 ReAct 切成 4 个节点：
-
-### 1）`reason_node`
-
-LLM 分析当前状态，决定下一步行动。
-
-### 2）`router`
-
-解析 reason 的 output：
-
-- 如果要用工具 → 跳到 `tool_node`
-- 如果可以直接回答 → 跳到 `final_answer_node`
-
-### 3）`tool_node`
-
-执行工具（搜索、SQL、RAG、API 等），写入 observation。
-
-### 4）`final_answer_node`
-
-LLM 根据 observation 汇总答复。
-
-完整流程：
-
-```
-reason → router → (tool → reason → ...) OR final_answer
+```text
+[START]
+   ↓
+[模型思考节点（Reason）]  ←─────────────┐
+   ↓ (条件路由：模型要求调工具了吗？)      │
+   ├── 要调工具 ──→ [工具执行节点（Tool）] ──┘ (把工具结果写回 State，再让模型继续想)
+   └── 不用调了 ──→ [END] (直接把最终回答输出给用户)
 ```
 
-这个就是 **可控版 ReAct**。
+* **State 里存什么**：核心就是不断追加的 `messages`（包含用户提问、模型思考与工具调用请求、工具返回的真实结果）。
+* **循环怎么停**：一旦大模型判断“手头信息足够回答问题了”，不再发出工具调用指令，条件路由就会把流程导向 `END` 结束。
 
-------
+---
 
-# 🧱 三、定义 State（ReAct 必须有的字段）
+## 三、为什么生产环境要用 LangGraph 版 ReAct，而不用老版 LangChain？
 
-```python
-from typing import TypedDict, List
-from langchain_core.messages import BaseMessage
+| 对比点 | 传统 LangChain ReAct | LangGraph 版 ReAct |
+| --- | --- | --- |
+| **防死循环/防跑偏** | 黑盒里自己转圈，容易失控 | 你掌控路由逻辑，可以随时设最大步数上限或强制兜底 |
+| **高危工具拦截** | 很难中途拦住 | **在 Router 里一拦截就能触发 Interrupt**：比如发现要执行 `DROP` 或大额退款，立刻暂停等人工确认！ |
+| **结合 RAG 知识库** | 死板固定先查再答 | 把 RAG 当成一个工具交给 ReAct，**模型自己判断要不要查、查不够还能换关键词再查一次** |
+| **流式展示与排错** | 只能干等结果 | 实时向前端推送“正在查订单 → 正在翻手册 → 开始回答”，每一步还能回放 |
 
-class State(TypedDict):
-    messages: List[BaseMessage]   # 历史对话
-    thought: str                  # LLM 推理内容
-    action: str                   # 工具动作
-    action_input: str             # 工具参数
-    observation: str              # 工具返回
-```
+---
 
-LangGraph 会自动合并这些字段。
+## 四、落地避坑 2 条铁律
 
-------
+1. **一定要设循环次数上限（Recursion Limit）**：万一某个外部 API 一直返回空，大模型可能会执着地死循环重试，设好上限（比如最多 5～8 步）超时直接转人工或温和兜底。
+2. **高危工具必加“红绿灯”**：查询类工具（查天气、查知识库、查订单）放行自动执行；写入/修改/发钱类工具，一定在进入 `tool_node` 前触发人工确认。
 
-# 🧠 四、构建 ReAct Agent 的核心节点
-
-## ⭐ 1）Reason 节点（推理）
-
-这是 ReAct 的 “Thought” 部分。
-
-```python
-def reason_node(state: State):
-    prompt = """
-你是 ReAct agent，请按以下格式输出：
-Thought: ...
-Action: <tool_name> 或 "none"
-Action Input: <参数，没有则为空>
-"""
-    msg = llm.invoke([
-        *state["messages"],
-        HumanMessage(prompt)
-    ])
-    
-    # 假设你解析出了如下格式：
-    thought, action, action_input = parse(msg.content)
-    
-    return {
-        "thought": thought,
-        "action": action,
-        "action_input": action_input,
-        "messages": state["messages"] + [msg]
-    }
-```
-
-解析 output 格式是关键，你可以严格控制格式。
-
-------
-
-## ⭐ 2）Router 节点（决定走工具还是结束）
-
-```python
-def router(state: State):
-    if state["action"] == "none":
-        return "final_answer"
-    else:
-        return "tool"
-```
-
-------
-
-## ⭐ 3）Tool 节点（执行工具动作）
-
-例如搜索工具：
-
-```python
-def tool_node(state: State):
-    action = state["action"]
-    param = state["action_input"]
-
-    if action == "search":
-        result = search_api(param)
-    elif action == "sql":
-        result = sql_executor(param)
-    else:
-        result = f"Unknown tool: {action}"
-
-    return {
-        "observation": result,
-        "messages": state["messages"] + [
-            AIMessage(f"Observation: {result}")
-        ]
-    }
-```
-
-工具结果写入 observation。
-
-------
-
-## ⭐ 4）最终回答节点
-
-```python
-def final_answer(state: State):
-    msg = llm.invoke(
-        state["messages"] + [
-            HumanMessage("基于上面的 observation 给出最终答案")
-        ]
-    )
-    return {
-        "messages": state["messages"] + [msg]
-    }
-```
-
-------
-
-# 🧱 五、构建 LangGraph 图（最核心部分）
-
-```python
-from langgraph.graph import StateGraph, END
-
-graph = StateGraph(State)
-
-graph.add_node("reason", reason_node)
-graph.add_node("tool", tool_node)
-graph.add_node("final_answer", final_answer)
-
-graph.set_entry_point("reason")
-
-graph.add_conditional_edges("reason", router, {
-    "tool": "tool",
-    "final_answer": "final_answer"
-})
-
-graph.add_edge("tool", "reason")
-graph.add_edge("final_answer", END)
-
-app = graph.compile()
-```
-
-这个图就是通用 ReAct agent 的标准结构。
-
-- reason → tool → reason 循环
-- reason → final → END
-
-完全符合 ReAct 的设计。
-
-------
-
-# 🧪 六、实际运行（流式）
-
-```python
-for event in app.stream(
-    {"messages": [HumanMessage("地球到月球有多远？")]},
-    config={"thread_id": "u01"}
-):
-    print(event)
-```
-
-输出会包含：
-
-- 推理（Thought）
-- 工具选择（Action）
-- 工具结果（Observation）
-- 最终回答（Answer）
-
-你能看到完整 ReAct 过程。
-
-------
-
-# 🔥 七、加入 RAG = ReAct + Retrieval（企业最常用）
-
-加一个 retriever 工具即可：
-
-```
-reason -> 
-router -> 
-(tool: retriever) -> 
-reason -> 
-final_answer
-```
-
-这比 “纯 RAG” 强，因为 LLM 能自主选择：
-
-- 是否要检索？
-- 检索几次？
-- 是否需要进一步处理？
-
-------
-
-# 🧨 八、更高级功能：Interrupt + 人类确认（可控模式）
-
-当 ReAct 生成高风险 action：
-
-```
-Action: run_sql
-Action Input: "DROP TABLE user"
-```
-
-你可以在 router 阶段加一个中断：
-
-```python
-from langgraph.types import Interrupt
-
-def router(state):
-    if state["action"] == "run_sql" and "DROP" in state["action_input"]:
-        raise Interrupt("dangerous_sql")
-```
-
-前端捕获后，让用户确认：
-
-```python
-app.send({"confirm": True}, config={"thread_id": "u01"})
-```
-
-这就是 **可控 Agent**，比 LangChain 的原始 ReAct 安全太多。
-
-------
-
-# 🧩 九、为什么 LangGraph 是 ReAct 的最佳落地框架？
-
-| 能力                 | LangChain ReAct | LangGraph ReAct |
-| -------------------- | --------------- | --------------- |
-| 状态可控性           | ❌               | ✔               |
-| 可中断               | ❌               | ✔               |
-| 可恢复执行           | ❌               | ✔               |
-| 流式输出             | 有限            | 全事件流        |
-| 多节点控制           | 弱              | 强              |
-| ReAct 工具调用稳定性 | 弱              | 强              |
-| 可观测性             | 弱              | 极强            |
-
-LangGraph 让 ReAct 从“实验算法”变成“工程级 agent 框架”。
-
-------
-
-# 🎯 十、总结（抓住本质）
-
-### ✔ ReAct = 推理 + 行动循环
-
-### ✔ LangGraph = 最适合实现可控 ReAct 的框架
-
-（Reason → Router → Tool → Reason → … → Final Answer）
-
-### ✔ Checkpoint + Send + Streaming
-
-让 ReAct 成为：
-
-- 可恢复
-- 可观察
-- 可控
-- 可交互
-- 可审计
-
-的企业级智能体。
-
-一句话：
-
-> **LangChain 能 demo ReAct；LangGraph 才能部署 ReAct。**
-
-------
-
+> **一句话速记**：**ReAct 是“思考 ↔ 调工具”的循环脑回路**；用 **LangGraph** 实现它，你就同时拥有了 AI 的自主决策力和工程的绝对安全护栏。

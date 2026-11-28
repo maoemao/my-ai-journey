@@ -1,0 +1,35 @@
+# 复制到服务器 /etc/nginx/conf.d/tonyzou.biz.conf
+# 注意：服务器 80 端口已被现有服务占用，这里仅监听 443，完全不冲突！
+# 配合 Cloudflare 橙色小云朵（Proxied）+ Always Use HTTPS + Full (strict) 使用
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name tonyzou.biz www.tonyzou.biz;
+
+    # Cloudflare Origin Certificate（在 Cloudflare 后台免费签发，15 年有效）
+    ssl_certificate     /etc/nginx/ssl/tonyzou.biz.pem;
+    ssl_certificate_key /etc/nginx/ssl/tonyzou.biz.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    root /var/www/my-ai-journey;
+    index index.html;
+
+    # 开启 Gzip 压缩，VitePress 静态资源体积大幅缩小
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml;
+    gzip_min_length 1024;
+
+    # 适配 VitePress cleanUrls: true（无 .html 后缀路由）
+    location / {
+        try_files $uri $uri.html $uri/ =404;
+    }
+
+    # 带 hash 的静态资源长期强缓存
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
+    error_page 404 /404.html;
+}
